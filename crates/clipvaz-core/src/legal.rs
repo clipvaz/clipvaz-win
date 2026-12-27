@@ -97,7 +97,8 @@ pub const TERMS_SECTIONS: &[LegalSection] = &[
     LegalSection {
         heading: "2. License & Permitted Use",
         paragraphs: &[
-            "Clipvaz is provided as local desktop software for personal and professional productivity on supported Windows 11 x64 systems. You may use it only in compliance with applicable laws and your organization's security policies.",
+            "Clipvaz is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only). You may run, study, share, and modify the software under the terms of the AGPL v3 license accompanying this distribution.",
+            "In addition to the license terms, you agree to use Clipvaz in compliance with applicable laws and your organization's security policies.",
         ],
     },
     LegalSection {

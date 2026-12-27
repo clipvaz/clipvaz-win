@@ -4,8 +4,9 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?style=flat-square)](#developer-quick-start)
-[![Version](https://img.shields.io/badge/version-0.1.0--rc-emerald?style=flat-square)](#status--roadmap)
+[![Version](https://img.shields.io/badge/version-0.1.0--rc-10B981?style=flat-square)](#status--roadmap)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-success?style=flat-square)](#security--privacy)
+[![License](https://img.shields.io/badge/license-AGPL%20v3-blue?style=flat-square)](LICENSE)
 
 Clipvaz captures your clipboard locally, indexes it for instant search, enriches clips with smart previews and 1-click conversions, and keeps sensitive data out of disk history—without WebView2, Electron, or cloud accounts.
 
@@ -179,4 +180,4 @@ cargo test --workspace
 
 ## License
 
-TBD — license file has not yet been selected by the project owner.
+Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE) for the full text.
