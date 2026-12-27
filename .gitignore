@@ -1,0 +1,76 @@
+# Rust / Cargo build outputs (keep Cargo.lock tracked)
+/target/
+/dist/
+*.pdb
+*.exe
+*.dll
+*.msi
+*.wixobj
+*.wixpdb
+
+# Release / archive artifacts
+*.zip
+*.7z
+*.tar.gz
+SHA256SUMS*.txt
+
+# Internal planning, docs, specs, spikes & verification dumps (local only)
+/docs/
+/openspec/
+/tasks/
+/artifacts/
+/plans/
+/spikes/
+/tmp/
+/temp/
+/AGENTS.md
+
+# Local runtime data, databases, backups & model packs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.dpapi
+*.clipvaz
+*.onnx
+*.part
+*.bak
+*.tmp
+tmp_drop/
+addons/
+threat_feeds_cache.txt
+
+# Secrets, certificates & signing keys (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.p12
+*.key
+*.cer
+*.crt
+*.snk
+*.keystore
+
+# Diagnostic logs
+*.log
+*.log.old
+
+# Python scratch
+__pycache__/
+*.py[cod]
+
+# OS metadata, editors & local AI/code indexes
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.vscode/
+.idea/
+.codegraph/
+.claude/
+.antigravity/

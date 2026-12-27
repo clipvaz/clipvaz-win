@@ -1,0 +1,224 @@
+//! `clipvaz-ui` presentation composition root.
+//! Communicates with `clipvaz-daemon` exclusively through `clipvaz-protocol`.
+//! Never opens storage directly and never terminates the daemon on UI exit.
+
+#[cfg(windows)]
+mod ai_client;
+#[cfg(windows)]
+mod anchor;
+#[cfg(windows)]
+mod app_icons;
+mod convert_cards;
+#[cfg(windows)]
+mod fluent_menu;
+mod ipc_client;
+#[cfg(windows)]
+mod link_preview;
+#[cfg(windows)]
+mod media_preview;
+#[cfg(windows)]
+mod ole_drag;
+#[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+mod popup_chrome;
+#[cfg(windows)]
+mod popup_layout;
+#[cfg(windows)]
+mod popup_menus;
+#[cfg(windows)]
+mod popup_paint;
+mod popup_state;
+mod preview_cards;
+mod preview_popover;
+#[cfg(windows)]
+mod render;
+#[cfg(windows)]
+mod render_3d;
+#[cfg(windows)]
+mod rich_edit;
+#[cfg(windows)]
+mod screen_share;
+#[cfg(windows)]
+mod screen_tools;
+#[cfg(windows)]
+mod selection_bar;
+#[cfg(windows)]
+mod sticker;
+#[cfg(windows)]
+mod subview_ui;
+mod ui_prefs;
+#[cfg(windows)]
+mod view_router;
+#[cfg(windows)]
+mod win_clipboard;
+
+use std::process::ExitCode;
+
+use clipvaz_protocol::PROTOCOL_VERSION;
+
+const DEFAULT_INSTANCE: &str = "v1";
+const DEFAULT_PAGE_LIMIT: u32 = 20;
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut instance_key = DEFAULT_INSTANCE.to_owned();
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--instance" {
+            let Some(key) = raw_args.get(i + 1) else {
+                eprintln!("clipvaz-ui: missing key after --instance");
+                return ExitCode::from(1);
+            };
+            instance_key = key.clone();
+            i += 2;
+        } else {
+            args.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
+
+    match args.first().map(String::as_str) {
+        Some("--check") if args.len() == 1 => {
+            println!("clipvaz-ui ok protocol=v{PROTOCOL_VERSION}");
+            ExitCode::SUCCESS
+        }
+        Some("--status") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let snap = client.get_snapshot()?;
+            println!(
+                "clipvaz-ui connected protocol=v{PROTOCOL_VERSION} instance={} revision={} capture={:?} active_paste={}",
+                snap.daemon_instance_id,
+                snap.revision,
+                snap.capture,
+                snap.active_paste.is_some()
+            );
+            Ok(())
+        }),
+        Some("--list") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let (rev, items) = client.list_clips(DEFAULT_PAGE_LIMIT)?;
+            println!("revision={rev} count={}", items.len());
+            for item in items {
+                println!(
+                    "id={} kind={:?} pinned={} uses={}",
+                    item.id, item.kind, item.pinned, item.use_count
+                );
+            }
+            Ok(())
+        }),
+        Some("--search") if args.len() == 2 => {
+            let query = &args[1];
+            run_connected(&instance_key, |client| {
+                let (rev, items) =
+                    client.search_clips(query, false, None, None, DEFAULT_PAGE_LIMIT)?;
+                println!("revision={rev} count={}", items.len());
+                for item in items {
+                    println!(
+                        "id={} kind={:?} pinned={} uses={}",
+                        item.id, item.kind, item.pinned, item.use_count
+                    );
+                }
+                Ok(())
+            })
+        }
+        Some("--enable-capture") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let rev = client.set_capture(true)?;
+            println!("capture=Active revision={rev}");
+            Ok(())
+        }),
+        Some("--disable-capture") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let rev = client.set_capture(false)?;
+            println!("capture=Disabled revision={rev}");
+            Ok(())
+        }),
+        Some("--clear-history") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let (rev, clips, pinned) = client.get_clear_impact()?;
+            let next_rev = client.clear_history(rev)?;
+            println!(
+                "cleared clips={clips} pinned={pinned} revision={next_rev} (logical deletion only)"
+            );
+            Ok(())
+        }),
+        Some("--repair-fts") if args.len() == 1 => run_connected(&instance_key, |client| {
+            let rev = client.repair_fts()?;
+            println!("fts_rebuilt=true revision={rev}");
+            Ok(())
+        }),
+        #[cfg(windows)]
+        Some("--sticker") if args.len() == 2 => {
+            match sticker::run_sticker_from_file(std::path::Path::new(&args[1]), false) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("clipvaz-ui: sticker failed: {msg}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
+        Some("--note") if args.len() == 2 => {
+            match sticker::run_sticker_from_file(std::path::Path::new(&args[1]), true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("clipvaz-ui: floating note failed: {msg}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
+        Some("--popup-smoke") if args.len() == 1 => match popup::run_popup(true, &instance_key) {
+            Ok((acrylic, count)) => {
+                println!("clipvaz-ui popup ok acrylic={acrylic} count={count}");
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("clipvaz-ui: popup failed: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        #[cfg(windows)]
+        None => match popup::run_popup(false, &instance_key) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("clipvaz-ui: popup failed: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        #[cfg(windows)]
+        Some("--popup") if args.len() == 1 => match popup::run_popup(false, &instance_key) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("clipvaz-ui: popup failed: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        #[cfg(not(windows))]
+        None | Some("--popup") | Some("--popup-smoke") => {
+            eprintln!("clipvaz-ui: Windows 11 x64 is the only supported runtime target");
+            ExitCode::from(1)
+        }
+        Some(other) => {
+            eprintln!("clipvaz-ui: invalid arguments near '{other}'");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_connected(
+    instance_key: &str,
+    action: impl FnOnce(&mut ipc_client::DaemonClient) -> Result<(), ipc_client::ClientError>,
+) -> ExitCode {
+    let mut client = match ipc_client::DaemonClient::connect(instance_key) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("clipvaz-ui: daemon unavailable: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match action(&mut client) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("clipvaz-ui: request failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
