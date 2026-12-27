@@ -8,6 +8,8 @@
 [![Telemetry](https://img.shields.io/badge/telemetry-none-success?style=flat-square)](#security--privacy)
 [![License](https://img.shields.io/badge/license-AGPL%20v3-blue?style=flat-square)](LICENSE)
 
+![Clipvaz — Local-first clipboard manager for Windows 11](.github/assets/social-preview.png)
+
 Clipvaz captures your clipboard locally, indexes it for instant search, enriches clips with smart previews and 1-click conversions, and keeps sensitive data out of disk history—without WebView2, Electron, or cloud accounts.
 
 ---
