@@ -35,8 +35,7 @@
         <RemoveRegistryValue
             Root="HKCU"
             Key="Software\Microsoft\Windows\CurrentVersion\Run"
-            Name="Clipvaz"
-            Action="removeOnUninstall" />
+            Name="Clipvaz" />
       </Component>
 
       <Component Id="UiExe" Guid="A2E8B5F0-6C34-4D19-8A2B-7F3C9E1B5002">
