@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 (MSI + Portable ZIP) & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Verify release version matches tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag_name || github.ref_name }}"
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+          } else {
+            throw "Could not read workspace version from Cargo.toml"
+          }
+          if ($tag -ne "v$ver") {
+            throw "Tag '$tag' does not match Cargo.toml version 'v$ver'"
+          }
+          Write-Output "VERSION=$ver" >> $env:GITHUB_ENV
+          Write-Output "TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Build locked release binaries
+        run: cargo build --release --locked -p clipvaz-daemon -p clipvaz-ui
+
+      - name: Smoke-test release daemon
+        shell: pwsh
+        run: |
+          $tmpDb = Join-Path $env:TEMP ("clipvaz-ci-" + [guid]::NewGuid().ToString("N") + ".db")
+          $proc = Start-Process -FilePath "target\release\clipvaz-daemon.exe" -ArgumentList @("--db", $tmpDb, "--instance", "ci-release-smoke") -PassThru -WindowStyle Hidden
+          Start-Sleep -Milliseconds 1000
+          & "target\release\clipvaz-daemon.exe" --instance ci-release-smoke --check
+          if ($LASTEXITCODE -ne 0) { throw "daemon --check failed" }
+          & "target\release\clipvaz-daemon.exe" --instance ci-release-smoke --stop
+          if ($LASTEXITCODE -ne 0) { throw "daemon --stop failed" }
+          $proc.WaitForExit(5000) | Out-Null
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package-portable.ps1 -SkipBuild
+
+      - name: Build Per-User MSI Installer
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/build-msi.ps1 -SkipBuild
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @(
+            "target\release\clipvaz-daemon.exe",
+            "target\release\clipvaz-ui.exe",
+            "dist\clipvaz-$env:VERSION-windows-x64-portable.zip",
+            "dist\clipvaz-$env:VERSION-windows-x64.msi"
+          )
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Missing artifact: $f" }
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          Set-Content -Path "dist\SHA256SUMS.txt" -Value ($lines -join "`n") -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Clipvaz ${{ env.TAG }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(env.TAG, '-rc') || contains(env.TAG, '-beta') || contains(env.TAG, '-alpha') }}
+          body: |
+            ## Downloads (Windows 11 x64)
+            - **Installer (recommended, no admin required):** `clipvaz-${{ env.VERSION }}-windows-x64.msi`
+            - **Portable ZIP:** `clipvaz-${{ env.VERSION }}-windows-x64-portable.zip`
+            - **Checksums:** `SHA256SUMS.txt`
+
+            > **Note:** Release binaries and installers are currently **unsigned** (Windows SmartScreen may show a warning). Verify `SHA256SUMS.txt` before running.
+          files: |
+            dist/clipvaz-${{ env.VERSION }}-windows-x64.msi
+            dist/clipvaz-${{ env.VERSION }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt

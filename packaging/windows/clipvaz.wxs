@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Clipvaz"
+      Manufacturer="Clipvaz Project"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="7C3B1F24-9A4E-4B18-8E51-2D6F0C9A4B11"
+      Scope="perUser"
+      Compressed="yes">
+    <SummaryInformation Description="Clipvaz local-first clipboard manager for Windows 11" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Clipvaz is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Clipvaz" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Clipvaz" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Component Id="DaemonExe" Guid="9D74C3A1-41B2-4F55-9B3C-6E2A1D8F4001">
+        <File Id="ClipvazDaemonExe" Source="$(var.DaemonExe)" KeyPath="no" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\Clipvaz\Install"
+            Name="DaemonInstalled"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        <!-- Cleanly remove optional auto-start Run entry on uninstall while keeping user history in %LOCALAPPDATA%\Clipvaz -->
+        <RemoveRegistryValue
+            Root="HKCU"
+            Key="Software\Microsoft\Windows\CurrentVersion\Run"
+            Name="Clipvaz"
+            Action="removeOnUninstall" />
+      </Component>
+
+      <Component Id="UiExe" Guid="A2E8B5F0-6C34-4D19-8A2B-7F3C9E1B5002">
+        <File Id="ClipvazUiExe" Source="$(var.UiExe)" KeyPath="no" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\Clipvaz\Install"
+            Name="UiInstalled"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="DocsReadme" Guid="B4F9D2E1-8A45-4E2A-9C3D-804DAE2C6003">
+        <File Id="ReadmeMd" Source="$(var.ReadmePath)" KeyPath="no" />
+        <File Id="SecurityMd" Source="$(var.SecurityPath)" KeyPath="no" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\Clipvaz\Install"
+            Name="DocsInstalled"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ProductShortcuts" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="C6A1E4F2-9B56-4F3B-AD4E-915EBF3D7004">
+        <Shortcut
+            Id="ClipvazStartMenuShortcut"
+            Name="Clipvaz"
+            Description="Open Clipvaz clipboard manager"
+            Target="[INSTALLFOLDER]clipvaz-ui.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\Clipvaz\Install"
+            Name="ShortcutInstalled"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Clipvaz" Level="1">
+      <ComponentGroupRef Id="ProductFiles" />
+      <ComponentGroupRef Id="ProductShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

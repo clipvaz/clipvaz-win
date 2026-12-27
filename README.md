@@ -79,16 +79,20 @@ Workspace crates:
 
 ---
 
-## User Quick Start (Portable ZIP)
+## User Quick Start (Windows 11 x64)
 
-1. Download `clipvaz-0.1.0-windows-x64-portable.zip` and `SHA256SUMS.txt` from Releases.
+1. Download either the **MSI installer** (`clipvaz-0.1.0-windows-x64.msi`, per-user — no admin required) or the **Portable ZIP** (`clipvaz-0.1.0-windows-x64-portable.zip`), plus `SHA256SUMS.txt` from GitHub Releases.
 2. Verify the checksum:
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.0-windows-x64-portable.zip
+   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.0-windows-x64.msi
    ```
-3. Extract to a folder of your choice and run `clipvaz-daemon.exe`, then `clipvaz-ui.exe`.
+3. Run the installer (or extract the ZIP and start `clipvaz-daemon.exe`, then `clipvaz-ui.exe`).
 4. Clipboard capture starts **Disabled** — enable it explicitly when ready from the popup or **Settings**.
-5. To uninstall and restore Windows registry entries (`Run\Clipvaz` and opt-in `Win+V` override):
+5. To build the MSI installer locally (requires WiX Toolset v5: `dotnet tool install --global wix --version 5.0.2`):
+   ```powershell
+   .\scripts\build-msi.ps1
+   ```
+6. To uninstall and restore Windows registry entries (`Run\Clipvaz` and opt-in `Win+V` override):
    ```powershell
    # Preview changes first (dry-run)
    .\scripts\uninstall-restore.ps1
