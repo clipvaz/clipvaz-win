@@ -17,6 +17,7 @@ pub mod font_meta;
 pub mod fts_sanitize;
 pub mod fuzzy_search;
 pub mod image_dib;
+pub mod image_meta;
 pub(crate) mod json_mini;
 pub mod legal;
 pub mod link_preview;

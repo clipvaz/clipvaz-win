@@ -404,7 +404,73 @@ fn extract_tag_name(tag: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Indents HTML/XML/SVG tags cleanly by 2 spaces per nesting level.
+fn is_raw_html_tag(name_lower: &str) -> bool {
+    matches!(name_lower, "pre" | "textarea" | "script" | "style")
+}
+
+/// Finds the byte index right after the matching closing tag `</tag>` (case-insensitive).
+/// Inside `<script>`, skips JS string literals, template literals, and comments so `"</script>"`
+/// inside code does not close the block early.
+fn find_raw_html_close(src: &str, start: usize, tag_lower: &str) -> usize {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let is_script = tag_lower == "script";
+    let mut j = start;
+    let mut quote: u8 = 0;
+    while j + 2 + tag_lower.len() < len {
+        if is_script {
+            let b = bytes[j];
+            if quote != 0 {
+                if b == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                }
+                j += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' || b == b'`' {
+                quote = b;
+                j += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(j + 1) == Some(&b'/') {
+                j += 2;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if b == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                j += 2;
+                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(len);
+                continue;
+            }
+        }
+        if bytes[j] == b'<'
+            && bytes[j + 1] == b'/'
+            && let Some(cand) = bytes.get(j + 2..j + 2 + tag_lower.len())
+            && cand.eq_ignore_ascii_case(tag_lower.as_bytes())
+        {
+            let after = j + 2 + tag_lower.len();
+            if let Some(&b) = bytes.get(after)
+                && (b == b'>' || b.is_ascii_whitespace())
+                && let Some(gt_rel) = src[after..].find('>')
+            {
+                return after + gt_rel + 1;
+            }
+        }
+        j += 1;
+    }
+    len
+}
+
+/// Indents HTML/XML/SVG tags cleanly by 2 spaces per nesting level while preserving raw-text tags.
 fn beautify_html(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + src.len() / 4);
     let mut indent: usize = 0;
@@ -448,6 +514,15 @@ fn beautify_html(src: &str) -> String {
             let is_self_closing = tag.ends_with("/>");
             let name = extract_tag_name(tag);
 
+            if !is_closing && !is_decl && !is_self_closing && is_raw_html_tag(&name) {
+                let raw_end = find_raw_html_close(src, i, &name);
+                push_indent(&mut out, indent);
+                out.push_str(&src[start..raw_end]);
+                out.push('\n');
+                i = raw_end;
+                continue;
+            }
+
             if is_closing {
                 indent = indent.saturating_sub(1);
             }
@@ -476,7 +551,8 @@ fn beautify_html(src: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Minifies HTML/XML/SVG by removing comments and collapsing inter-tag whitespace.
+/// Minifies HTML/XML/SVG by removing comments and collapsing inter-tag whitespace,
+/// preserving verbatim content inside `<pre>`, `<textarea>`, `<script>`, and `<style>`.
 fn minify_html(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
@@ -509,7 +585,18 @@ fn minify_html(src: &str) -> String {
                 }
                 i += 1;
             }
-            out.push_str(src[start..i].trim());
+            let tag = src[start..i].trim();
+            let is_closing = tag.starts_with("</");
+            let is_decl = tag.starts_with("<!") || tag.starts_with("<?");
+            let is_self_closing = tag.ends_with("/>");
+            let name = extract_tag_name(tag);
+            if !is_closing && !is_decl && !is_self_closing && is_raw_html_tag(&name) {
+                let raw_end = find_raw_html_close(src, i, &name);
+                out.push_str(&src[start..raw_end]);
+                i = raw_end;
+            } else {
+                out.push_str(tag);
+            }
         } else {
             let start = i;
             while i < len && bytes[i] != b'<' {
@@ -815,5 +902,23 @@ mod tests {
             py_min,
             "#!/usr/bin/env python3\ndef greet():\n    msg = \"#keep\"\n    return msg"
         );
+
+        // Raw-text HTML elements keep internal whitespace/newlines verbatim.
+        let raw_html =
+            "<div>  hello  <PRE>line 1\n  line 2</PRE>  <textarea>a   b\n  c</textarea>  </div>";
+        let min_raw = minify_html(raw_html);
+        assert!(min_raw.contains("<PRE>line 1\n  line 2</PRE>"));
+        assert!(min_raw.contains("<textarea>a   b\n  c</textarea>"));
+        let pretty_raw = beautify_html("<div><script>const x = 1;\n  const y = 2;</script></div>");
+        assert!(pretty_raw.contains("<script>const x = 1;\n  const y = 2;</script>"));
+        // `</script>` inside a JS string literal must not close the raw block early.
+        let tricky_script = r#"<div><script>const s = "</script>";
+  const ok = 1;</script><span>  hi  </span></div>"#;
+        let min_tricky = minify_html(tricky_script);
+        assert!(min_tricky.contains(
+            r#"<script>const s = "</script>";
+  const ok = 1;</script>"#
+        ));
+        assert!(min_tricky.contains("<span>hi</span>"));
     }
 }

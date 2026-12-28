@@ -1,0 +1,299 @@
+---
+import { asset, ROLE_USE_CASES, WORKFLOW_SPOTLIGHTS, CASE_STUDIES, FEATURE_GROUPS, RELEASE } from '../data/showcase';
+---
+
+<!-- Section 4: Visual Role Cards (Short Checklist Points + Role Icons) -->
+<section id="use-cases" class="section section-rule">
+  <div class="container">
+    <div class="head-block">
+      <h2 class="display-h2" data-reveal>Built for how you actually work.</h2>
+      <p class="lead-copy head-sub" data-reveal>
+        Shortcuts built for what you copy most.
+      </p>
+    </div>
+
+    <div class="role-cards-grid">
+      {ROLE_USE_CASES.map((item) => (
+        <article class="role-card" data-reveal>
+          <div class="role-card-head">
+            <span class="role-icon" aria-hidden="true">
+              {item.id === 'designers' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="13.5" cy="6.5" r="0.5" fill="currentColor"></circle>
+                  <circle cx="17.5" cy="10.5" r="0.5" fill="currentColor"></circle>
+                  <circle cx="8.5" cy="7.5" r="0.5" fill="currentColor"></circle>
+                  <circle cx="6.5" cy="12.5" r="0.5" fill="currentColor"></circle>
+                  <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"></path>
+                </svg>
+              )}
+              {item.id === 'developers' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="16 18 22 12 16 6"></polyline>
+                  <polyline points="8 6 2 12 8 18"></polyline>
+                </svg>
+              )}
+              {item.id === 'office' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="7" width="18" height="13" rx="2"></rect>
+                  <path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                  <path d="M3 13h18"></path>
+                </svg>
+              )}
+              {item.id === 'support' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                  <path d="M8 10h8"></path>
+                  <path d="M8 14h5"></path>
+                </svg>
+              )}
+              {item.id === 'students' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+                </svg>
+              )}
+              {item.id === 'everyday' && (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="8" height="8" rx="1.5"></rect>
+                  <rect x="13" y="3" width="8" height="8" rx="1.5"></rect>
+                  <rect x="3" y="13" width="8" height="8" rx="1.5"></rect>
+                  <rect x="13" y="13" width="8" height="8" rx="1.5"></rect>
+                </svg>
+              )}
+            </span>
+            <div>
+              <h3 class="role-card-title">{item.role}</h3>
+              <p class="role-card-sub">{item.subtitle}</p>
+            </div>
+          </div>
+
+          <ul class="role-checklist">
+            {item.points.map((pt) => (
+              <li>
+                <svg class="role-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5"></path>
+                </svg>
+                <span>{pt}</span>
+              </li>
+            ))}
+          </ul>
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<!-- Section 5: Sessions, Templates & Instant Tools -->
+<section id="workflows" class="section section-rule">
+  <div class="container">
+    <div class="head-block">
+      <h2 class="display-h2" data-reveal>Sessions, templates, and spaces for repeat work.</h2>
+      <p class="lead-copy head-sub" data-reveal>
+        Group project clips, reuse variable replies, and keep Work separate from Personal.
+      </p>
+    </div>
+
+    <div class="gallery-stack">
+      {WORKFLOW_SPOTLIGHTS.map((item, idx) => (
+        <article class={`gallery-row ${idx % 2 === 1 ? 'is-flipped' : ''}`} data-reveal>
+          <div class="gallery-copy">
+            <h3>{item.title}</h3>
+            <p class="gallery-body">{item.benefit}</p>
+            <ul class="gallery-notes">
+              {item.highlights.map((pt) => (
+                <li>{pt}</li>
+              ))}
+            </ul>
+          </div>
+          <div class="gallery-media">
+            <div class="app-shot gallery-shot" data-parallax-shot>
+              <img src={asset(item.image)} alt={item.alt} width="553" height="603" loading="lazy" decoding="async" />
+            </div>
+          </div>
+        </article>
+      ))}
+    </div>
+
+    <!-- Compact Multi-Workspace & Form Paste Queue bar -->
+    <div class="workspace-bar" data-reveal>
+      <div class="workspace-bar-left">
+        <h3>5 Workspaces &amp; 20-Item Paste Queue</h3>
+        <p>Isolate Personal, Work, and Client histories or line up fields to fill long forms in order.</p>
+        <div class="workspace-strip" aria-label="Multi-workspace example">
+          <span class="ws-chip is-active">Personal</span>
+          <span class="ws-chip">Work</span>
+          <span class="ws-chip">Client A</span>
+          <span class="ws-chip">Design</span>
+          <span class="ws-chip">Study</span>
+        </div>
+      </div>
+      <div class="workspace-bar-stats">
+        <div class="mini-spec">
+          <span class="mini-val tabular">5 spaces</span>
+          <span class="mini-lbl">Isolated Workspaces</span>
+        </div>
+        <div class="mini-spec">
+          <span class="mini-val tabular">20 items</span>
+          <span class="mini-lbl">Form Paste Queue</span>
+        </div>
+        <div class="mini-spec">
+          <span class="mini-val">Unlimited</span>
+          <span class="mini-lbl">Local history</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 6: Clean Step-Compression Cards -->
+<section id="examples" class="section section-rule">
+  <div class="container">
+    <div class="head-block">
+      <h2 class="display-h2" data-reveal>Skip the extra steps you do every day.</h2>
+      <p class="lead-copy head-sub" data-reveal>
+        Finish common tasks inside one popup instead of bouncing across apps and tabs.
+      </p>
+    </div>
+
+    <div class="flow-cards-grid">
+      {CASE_STUDIES.map((cs) => (
+        <article class="flow-card" data-reveal>
+          <div class="flow-card-head">
+            <div class="flow-title-group">
+              <span class="flow-icon" aria-hidden="true">
+                {cs.id === 'blur' && (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                    <circle cx="9" cy="9" r="2"></circle>
+                    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+                  </svg>
+                )}
+                {cs.id === 'pdf' && (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <path d="M12 18v-6"></path>
+                    <path d="m9 15 3 3 3-3"></path>
+                  </svg>
+                )}
+                {cs.id === 'link' && (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+                  </svg>
+                )}
+                {cs.id === 'convert' && (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M8 3 4 7l4 4"></path>
+                    <path d="M4 7h16"></path>
+                    <path d="m16 21 4-4-4-4"></path>
+                    <path d="M20 17H4"></path>
+                  </svg>
+                )}
+              </span>
+              <div>
+                <h3>{cs.task}</h3>
+                <p class="flow-highlight">{cs.highlight}</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="flow-lane is-before">
+            <span class="flow-lane-tag">Usual</span>
+            <div class="step-chain">
+              {cs.beforeSteps.map((st, idx) => (
+                <>
+                  {idx > 0 && <span class="step-arrow" aria-hidden="true">&rarr;</span>}
+                  <span class="step-node">{st}</span>
+                </>
+              ))}
+            </div>
+          </div>
+
+          <div class="flow-lane is-after">
+            <span class="flow-lane-tag is-accent">Clipvaz</span>
+            <div class="step-chain">
+              {cs.afterSteps.map((st, idx) => (
+                <>
+                  {idx > 0 && <span class="step-arrow is-accent" aria-hidden="true">&rarr;</span>}
+                  <span class="step-node is-accent">{st}</span>
+                </>
+              ))}
+            </div>
+            <span class="flow-saved-note tabular">{cs.saved}</span>
+          </div>
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<!-- Section 7: Visual Feature Explorer (Checklist + Dynamic Live App Capture!) -->
+<section id="features" class="section section-rule">
+  <div class="container">
+    <div class="features-top">
+      <div class="head-block-tight">
+        <h2 class="display-h2" data-reveal>Simple for quick pasting. Ready when you need more.</h2>
+      </div>
+      <a href={RELEASE.featuresUrl} target="_blank" rel="noopener noreferrer" class="text-link">
+        View all 142 features on GitHub
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m9 18 6-6-6-6"></path>
+        </svg>
+      </a>
+    </div>
+
+    <div class="features-surface" data-reveal>
+      <div class="segmented-bar" role="tablist" aria-label="Feature categories" id="feature-tabs">
+        {FEATURE_GROUPS.map((grp, idx) => (
+          <button
+            type="button"
+            role="tab"
+            class={`seg-btn ${idx === 0 ? 'is-active' : ''}`}
+            aria-selected={idx === 0 ? 'true' : 'false'}
+            data-fgroup={grp.id}
+          >
+            {grp.label}
+          </button>
+        ))}
+      </div>
+
+      <div class="feature-stage" id="feature-panels">
+        {FEATURE_GROUPS.map((grp, idx) => (
+          <div
+            class={`feature-view ${idx === 0 ? 'is-active' : ''}`}
+            role="tabpanel"
+            data-fpanel={grp.id}
+            hidden={idx !== 0}
+          >
+            <div class="feature-split">
+              <div class="feature-list-col">
+                <p class="feature-intro">{grp.summary}</p>
+                <ul class="feature-checklist">
+                  {grp.items.map((item) => (
+                    <li>
+                      <svg class="feat-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"></path>
+                      </svg>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div class="feature-visual-col">
+                <div class={`feature-visual-pair is-${grp.secondaryKind}`}>
+                  <div class="feature-shot-primary app-shot">
+                    <img src={asset(grp.image)} alt={grp.imageAlt} loading="lazy" decoding="async" />
+                  </div>
+                  <div class={`feature-shot-secondary app-shot ${grp.secondaryKind === 'phone' ? 'is-phone-frame' : ''}`}>
+                    <img src={asset(grp.secondaryImage)} alt={grp.secondaryAlt} loading="lazy" decoding="async" />
+                  </div>
+                </div>
+                <p class="feature-shot-caption">{grp.imageCaption}</p>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>

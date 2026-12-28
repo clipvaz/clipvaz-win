@@ -1,6 +1,6 @@
 # Clipvaz — Complete Feature Catalog
 
-All **142 verified user-facing features** implemented in Clipvaz for Windows 11 x64, organized by category.
+All **144 verified user-facing features** implemented in Clipvaz for Windows 11 x64, organized by category.
 
 > **Notes on optional features:**
 > - **Tier 3 Video / Audio actions** appear automatically only when `ffmpeg.exe` is available on `PATH`.
@@ -85,7 +85,7 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 49 | **Diff Viewer & Clean New-Code Extractor** | Compare changed lines side-by-side and copy clean code without `+`/`-` prefixes. |
 | 50 | **Inline Audio & Video Player (Zero-Idle MCI)** | Play and scrub local audio/video inside the preview with no idle background process *(blocked for sensitive/UNC paths)*. |
 | 51 | **Animated GIF & WebP Preview** | Watch animated images inline without launching an external viewer. |
-| 52 | **Inline SVG Preview, Optimizer & CSS Data URI** | Render sanitized SVGs visually, shrink markup, and export CSS Data URIs. |
+| 52 | **Inline SVG Preview, Optimizer & CSS Data URI** | Render sanitized SVGs visually, strip editor attrs (`inkscape:*`, `sodipodi:*`, `data-name`) & redundant decimal zeros safely, and export CSS Data URIs. |
 | 53 | **Color Preview (`HEX`/`RGB`/`HSL`/`OKLCH`), Tailwind & Harmonies** | Inspect swatches, nearest Tailwind color, editable harmonies, shades, and WCAG contrast. |
 | 54 | **CSS Visual Cards (Gradient & Box-Shadow)** | Recognizes CSS gradients and shadows automatically for instant visual context. |
 | 55 | **Aspect Ratio Detector & Quick Scale (`50%` / `200%`)** | Detects ratios like `16:9` from `W×H` values with 1-click half/double scaling. |
@@ -99,8 +99,8 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 63 | **Cron Humanizer** | Translates terse cron expressions into plain English schedules. |
 | 64 | **Connection String / DSN Inspector & Password Redaction** | Splits Host/Port/DB/Params with masked passwords and 1-click *Copy Sanitized DSN*. |
 | 65 | **Regex Live Tester** | Test regular expressions against sample input directly inside the inspector. |
-| 66 | **Timestamp, Countdown & Working-Day Calculator** | Converts Epoch/ULID/ISO dates with weekday, relative offset, and business-day counts. |
-| 67 | **Software-Rendered 3D Mesh Preview (`.stl`, `.obj`, `.glb`)** | Renders 3D mesh previews with theme accent lighting right inside the Preview Panel. |
+| 66 | **Timestamp, Countdown, DOY & Working-Day Calculator** | Converts Epoch/ULID/ISO dates with weekday, relative offset, DOY (`1–366`), ISO week, quarter, leap-year status, and O(1) business-day counts. |
+| 67 | **Interactive Software-Rendered 3D Mesh Preview (`.stl`, `.obj`, `.glb`)** | Renders multi-primitive `.glb`, `.stl`, and `.obj` previews with drag-to-orbit, scroll zoom, mesh counts, and theme accent lighting (0 MB idle RAM). |
 | 68 | **Font Metadata Preview (`.ttf`, `.otf`)** | Inspects font family names and metadata without installing or opening font tools. |
 | 69 | **Wi-Fi QR Payload Inspector (`WIFI:T:WPA;...`)** | Displays SSID, encryption type, and connection details before joining. |
 | 70 | **PEM Certificate / Key Block Inspector** | Identifies `BEGIN CERTIFICATE` / `PRIVATE KEY` blocks cleanly for safe handling. |
@@ -141,6 +141,7 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 91 | **Sample Data Generators** | Insert `/lorem 3p` placeholder text or offline `/dummy json` payloads instantly. |
 | 92 | **Quick Dev Commands** | Run `/chmod 755`, `/ip` (CIDR), `/http` (status lookup), `/epoch`, `/slug`, and `/unicode` inline. |
 | 93 | **Inline Encoding & Subtitle Commands** | Use `/b64` (encode/`-d`), `/url` (encode/`-d`), and `/srt` (strip timestamps) on the fly. |
+| 94 | **Date Calculator, Difference & Day-of-Year Commands (`/date`, `/datediff`, `/doy`)** | Compute mixed-sign `Y`/`M`/`W`/`D` offsets with month-end/leap clamping, order-independent spans (Y/M/D, weeks, hours, minutes, O(1) workdays, weekday counts, milestones, leap years), and DOY/ISO week/quarter offline. |
 
 ---
 
@@ -148,20 +149,20 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 
 | No | Feature | Benefit |
 |---:|---|---|
-| 94 | **JSON → Code / Type Generator** | Convert valid JSON to **TypeScript Interface**, **Rust `serde` Struct**, **Go Struct**, **Python Dataclass**, or **JSON Schema**. |
-| 95 | **cURL → Code Snippet Converter** | Turn DevTools `curl` into `fetch`, `axios`, `reqwest` (Rust), or `requests` (Python), or strip headers / extract URL. |
-| 96 | **SQL Formatter & TSV/JSON → SQL `INSERT`** | Pretty-print single-line SQL queries and generate `INSERT INTO` statements from data. |
-| 97 | **SQL `IN (...)` Clause Generator** | Convert tabular columns or line lists straight into `IN ('a', 'b', 'c')`. |
-| 98 | **Git URL Switcher & Stack Trace Path Chips** | Toggle repo URLs `HTTPS ↔ SSH` and jump directly on `src/main.rs:142`-style error paths. |
-| 99 | **Multi-Hash (`SHA-256`, `MD5`, `BLAKE3`) & Hash Verify** | Compute text/file checksums and compare against expected hashes. |
-| 100 | **PII & Secret Anonymizer** | Replace emails, phones, IPs, JWTs, and API keys with `[EMAIL_1]` / `[REDACTED_KEY]` before sharing. |
-| 101 | **Hidden / Invisible Character Detector & Stripper** | Spot and remove zero-width spaces, BOMs, and stray control characters safely. |
-| 102 | **Terminal, Code & Chat Noise Cleaner** | Strip ANSI escape codes, line numbers, diff markers, curly quotes, and messy chat log prefixes. |
-| 103 | **PDF Paragraph Unwrap** | Fix hard line breaks copied from PDFs into clean, flowing paragraphs. |
-| 104 | **Text Case & List Utilities** | Switch `camel`/`snake`/`kebab`/`Pascal`/`UPPER`/`lower`/`Title`, remove spaces, sort numbers, unique/join lines, and chunk long digits (cards/tracking numbers). |
-| 105 | **Email Extractor (`,` ↔ `;`) & Phone → WhatsApp (`wa.me`)** | Clean CC recipient lists for Gmail/Outlook and turn phone numbers into direct WhatsApp links. |
-| 106 | **Path Slash Swap (`\` ↔ `/`) & Open in File Explorer** | Convert Windows ↔ POSIX paths or jump straight to the referenced path in Explorer. |
-| 107 | **HTML → Markdown + `CF_HTML` Source URL Preservation** | Paste rich web HTML as clean Markdown while retaining the original source URL. |
+| 95 | **JSON → Code / Type Generator** | Convert valid JSON to **TypeScript Interface**, **Rust `serde` Struct**, **Go Struct**, **Python Dataclass**, or **JSON Schema**. |
+| 96 | **cURL → Code Snippet Converter** | Turn DevTools `curl` into `fetch`, `axios`, `reqwest` (Rust), or `requests` (Python), or strip headers / extract URL. |
+| 97 | **SQL Formatter & TSV/JSON → SQL `INSERT`** | Pretty-print single-line SQL queries and generate `INSERT INTO` statements from data. |
+| 98 | **SQL `IN (...)` Clause Generator** | Convert tabular columns or line lists straight into `IN ('a', 'b', 'c')`. |
+| 99 | **Git URL Switcher & Stack Trace Path Chips** | Toggle repo URLs `HTTPS ↔ SSH` and jump directly on `src/main.rs:142`-style error paths. |
+| 100 | **Multi-Hash (`SHA-256`, `SHA-512`, `MD5`, `BLAKE3`) & Hash Verify** | Compute text/file checksums (pure-Rust FIPS 180-4 SHA-512) and match against 32/64/128-hex candidates. |
+| 101 | **PII & Secret Anonymizer** | Replace emails, phones, IPs, JWTs, and API keys with `[EMAIL_1]` / `[REDACTED_KEY]` before sharing. |
+| 102 | **Hidden / Invisible Character Detector & Stripper** | Spot and remove zero-width spaces, BOMs, and stray control characters safely. |
+| 103 | **Terminal, Code & Chat Noise Cleaner** | Strip ANSI escape codes, line numbers, diff markers, curly quotes, and messy chat log prefixes. |
+| 104 | **PDF Paragraph Unwrap** | Fix hard line breaks copied from PDFs into clean, flowing paragraphs. |
+| 105 | **Text Case, Cleanup & List Utilities** | Switch `camel`/`snake`/`kebab`/`Pascal`/`UPPER`/`lower`/`Title`/`Sentence case`, collapse extra spaces, remove blank lines, one sentence/line, add line numbers, sort ascending, deduplicate keeping original order, sort & unique, reverse Unicode text, join lines, and chunk long digits. |
+| 106 | **Email Extractor (`,` ↔ `;`) & Phone → WhatsApp (`wa.me`)** | Clean CC recipient lists for Gmail/Outlook and turn phone numbers into direct WhatsApp links. |
+| 107 | **Path Slash Swap (`\` ↔ `/`) & Open in File Explorer** | Convert Windows ↔ POSIX paths or jump straight to the referenced path in Explorer. |
+| 108 | **HTML → Markdown + `CF_HTML` Source URL Preservation** | Paste rich web HTML as clean Markdown while retaining the original source URL *(HTML beautify/minify also preserves `<pre>`, `<textarea>`, `<script>`, and `<style>` blocks verbatim)*. |
 
 ---
 
@@ -169,11 +170,11 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 
 | No | Feature | Benefit |
 |---:|---|---|
-| 108 | **Canonical Base-Unit Engine (19 Dimensions)** | Converts `Number`, `Temperature`, `Mass` (`ons` 100 g vs `oz`), `Length`, `Area`, `Volume`, `Dimension2D`, `Dimension3D` (`A4`/`4K`), `Css` (`px`/`rem`/`pt`/DPI), `DataSize`, `Bandwidth` (`Mbps` ≠ `MB/s`), `Duration`, `FrameRate`, `Speed`, `Angle`, `Energy`, `Power`, `Pressure`, and `Gps` — with *Protected Zones* to avoid false hits on URLs, hex, or SKUs. |
-| 109 | **Batch `Convert All Units in Text` (Imperial ↔ Metric)** | Converts multiple units in paragraphs or recipes at once while keeping URLs and UTF-8 emoji intact. |
-| 110 | **Finance, Tax (PPN), *Terbilang*, Dirty Price Sum & Stats** | Add/split tax, sum messy price lists, spell out IDR amounts, and compute sum/avg/min/max on copied numbers. |
-| 111 | **US ↔ ID Separator Swap, Raw Number & Local Scales** | Flip `1.250,50` ↔ `1,250.50`, extract raw numbers, and understand `rb`/`jt`/`lusin`/`kodi`/`gross`/`rim`. |
-| 112 | **Cached FX Currency Conversion** | Fast offline-cached exchange rate lookups directly from search or preview. |
+| 109 | **Canonical Base-Unit Engine (19 Dimensions)** | Converts `Number`, `Temperature`, `Mass` (`ons` 100 g vs `oz`), `Length`, `Area`, `Volume`, `Dimension2D`, `Dimension3D` (`A4`/`4K`), `Css` (`px`/`rem`/`pt`/DPI), `DataSize`, `Bandwidth` (`Mbps` ≠ `MB/s`), `Duration`, `FrameRate`, `Speed`, `Angle`, `Energy`, `Power`, `Pressure`, and `Gps` — with *Protected Zones* to avoid false hits on URLs, hex, or SKUs. |
+| 110 | **Batch `Convert All Units in Text` (Imperial ↔ Metric)** | Converts multiple units in paragraphs or recipes at once while keeping URLs and UTF-8 emoji intact. |
+| 111 | **Finance, Tax (PPN), *Terbilang*, Dirty Price Sum & Stats** | Add/split tax, sum messy price lists, spell out IDR amounts, and compute sum/avg/min/max on copied numbers. |
+| 112 | **US ↔ ID Separator Swap, Raw Number & Local Scales** | Flip `1.250,50` ↔ `1,250.50`, extract raw numbers, and understand `rb`/`jt`/`lusin`/`kodi`/`gross`/`rim`. |
+| 113 | **Cached FX Currency Conversion** | Fast offline-cached exchange rate lookups directly from search or preview. |
 
 ---
 
@@ -181,15 +182,16 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 
 | No | Feature | Benefit |
 |---:|---|---|
-| 113 | **PDF Toolkit (Pure Rust)** | **Compress** (*Balanced* / *WA Small*), Keep/Delete Pages, **Merge**, Rotate 90° CW/CCW, Strip Metadata, and Extract Text. |
-| 114 | **Audio Tools** | **WAV** trim & split (`MM:SS` / `HH:MM:SS.ms`), convert to **MP3 / M4A**, and **Strip ID3** tags. |
-| 115 | **Video Goal Presets *(Lazy `ffmpeg`)*** | Hidden until `ffmpeg` is found on `PATH`: **Remux → MP4**, Mute Audio, **720p Web**, Extract Audio, and **→ GIF** *(≤ 15 s)*. |
-| 116 | **Docs, Config & Subtitle Converter** | `CSV ↔ TSV` → JSON / Markdown / `;`-CSV, `JSON ↔ YAML ↔ TOML`, `.env` → `.env.example`, and `SRT ↔ VTT`. |
-| 117 | **SVG File Optimize & ZIP Create / Inspect** | Optimize `.svg` files, create ZIP archives, and inspect ZIP contents safely. |
-| 118 | **Save Next to Original & Media Tools Defaults** | Save outputs beside the source file without overwriting; persist default image size, format, and PDF mode. |
-| 119 | **Async Progress, Cancel & Cloud/UNC Safety Guards** | Non-blocking progress with `.part` cleanup on cancel, plus explicit prompts before reading OneDrive Cloud-Only or UNC paths. |
-| 120 | **Offline & AI Translation (`FR-34`, 11 Languages)** | EN, ID, JA, ZH, KO, ES, FR, DE, AR, JV, and SU with smart auto-flip; choose **Opus-MT INT8** (~100 MB), **NLLB-200 INT8** (~900 MB), or **AI Connector** (0 MB/Ollama). Worker `clipvaz-ml` exits after 20 s idle; sensitive clips blocked. |
-| 121 | **Clear Translation Model Packs** | Remove downloaded offline model packs anytime to reclaim disk space. |
+| 114 | **PDF Toolkit (Pure Rust)** | **Compress** (*Balanced* / *WA Small*), Keep/Delete Pages, **Merge**, Rotate 90° CW/CCW, Strip Metadata, and Extract Text. |
+| 115 | **Audio Tools** | **WAV** trim & split (`MM:SS` / `HH:MM:SS.ms`), convert to **MP3 / M4A**, and **Strip ID3** tags. |
+| 116 | **Video Goal Presets *(Lazy `ffmpeg`)*** | Hidden until `ffmpeg` is found on `PATH`: **Remux → MP4**, Mute Audio, **720p Web**, Extract Audio, and **→ GIF** *(≤ 15 s)*. |
+| 117 | **Docs, Config & Subtitle Converter** | `CSV ↔ TSV` → JSON / Markdown / `;`-CSV, `JSON ↔ YAML ↔ TOML`, `.env` → `.env.example`, and `SRT ↔ VTT`. |
+| 118 | **SVG File Optimize & ZIP Create / Inspect** | Optimize `.svg` files, create ZIP archives, and inspect ZIP contents safely. |
+| 119 | **Lossless Image Metadata & AI Label Remover (`PNG` / `JPG` / `WebP`)** | Strip **AI labels only** (C2PA, IPTC `DigitalSourceType`, Extended XMP, generator prompts/tool tags) or **all metadata** (GPS, EXIF, IPTC, XMP, comments) without re-encoding pixels — preserves ICC profiles and JPEG orientation *(metadata only; invisible pixel watermarks untouched)*. |
+| 120 | **Save Next to Original & Media Tools Defaults** | Save outputs beside the source file without overwriting; persist default image size, format, and PDF mode. |
+| 121 | **Async Progress, Cancel & Cloud/UNC Safety Guards** | Non-blocking progress with `.part` cleanup on cancel, plus explicit prompts before reading OneDrive Cloud-Only or UNC paths. |
+| 122 | **Offline & AI Translation (`FR-34`, 11 Languages)** | EN, ID, JA, ZH, KO, ES, FR, DE, AR, JV, and SU with smart auto-flip; choose **Opus-MT INT8** (~100 MB), **NLLB-200 INT8** (~900 MB), or **AI Connector** (0 MB/Ollama). Worker `clipvaz-ml` exits after 20 s idle; sensitive clips blocked. |
+| 123 | **Clear Translation Model Packs** | Remove downloaded offline model packs anytime to reclaim disk space. |
 
 ---
 
@@ -197,24 +199,24 @@ All **142 verified user-facing features** implemented in Clipvaz for Windows 11 
 
 | No | Feature | Benefit |
 |---:|---|---|
-| 122 | **Clipboard Sessions (`AUTOINCREMENT` IDs)** | Save named snapshots of clips and browse them separately from live history. |
-| 123 | **Form-Fill Paste Queue (Max 20)** | Queue ordered items (`Q` / `Ctrl+Enter`) with explicit `Y` (*Mark Pasted*) / `K` (*Skip*) confirmation when paste outcome is unclear. |
-| 124 | **Local Templates** | Reusable snippets with `{{date}}`, `{{time}}`, `{{clip}}`, `{{var}}`, defaults, choices, and per-app scoping. |
-| 125 | **Template `@mention` Autocomplete & Cursor Hint** | Type `@` inside the template editor to insert variables and control final caret placement after paste. |
-| 126 | **Ad-Hoc Inline Placeholder Filler** | Fill `{{name}}` / `[PLACEHOLDER]` prompts straight from the Preview Panel without saving a template first. |
-| 127 | **Lightweight Workspaces (Max 5) & Global Item Toggle** | Separate *Personal*, *Work*, and *Client* in one SQLite DB (invisible when only 1 exists), with a *Global* toggle for shared Pins/Templates. |
-| 128 | **Presentation / Clean Mode** | Hide older history and sensitive clips instantly during screen sharing without deleting data. |
-| 129 | **Multi-Select Merge Text & Selection Stats** | Select multiple clips to merge them together or view combined counts/stats. |
-| 130 | **Multi-Select 2-Color WCAG Contrast Ratio** | Pick two color clips together to compute their WCAG contrast ratio immediately. |
-| 131 | **Paste Specific Clipboard Format** | Inspect all formats inside a clip (`HTML`, `RTF`, `Plain`, `PNG`/`DIB`) and paste only the one you want. |
-| 132 | **Paste as File & Copy-Only OLE Drag-Out (`15 min` TTL)** | Materialize clips as files for Explorer/chat paste or drag directly out of Clipvaz safely. |
-| 133 | **Self-Copy Guard Ring** | Prevents Clipvaz's own paste and conversion outputs from triggering duplicate captures. |
-| 134 | **LAN QR Share (Send & Receive)** | Share over local Wi-Fi via ephemeral QR link (`180 s` TTL, extendable) with HTTP Range streaming for larger files. |
-| 135 | **Optional BYOK AI Adapter** | Opt-in Rewrite & Summary via OpenAI-compatible endpoints or local Ollama/LM Studio (`allow_private_ips` toggle); blocks sensitive items. |
-| 136 | **Daemon-Owned Bounded Egress** | All link previews, threat feeds, and AI requests enforce size/timeout limits with no open redirects. |
-| 137 | **Hotkey Preset Switcher & Recoverable `Win+V` Override** | Change the global popup shortcut in Settings; restore Windows' default `Win+V` cleanly on uninstall. |
-| 138 | **Launch at Windows Startup Toggle** | Opt in to automatic launch when signing into Windows (`HKCU\...\Run`). |
-| 139 | **Retention Policy, Storage Quota & Manual Prune** | Configure text/media retention days, max items, and MB quota with on-demand pruning. |
-| 140 | **Health Report, SQLite `VACUUM`, Repair FTS5 & Clear Cache** | Diagnose DB health, shrink database size, rebuild search indexes (`--repair-fts`), and clear temp files. |
-| 141 | **Encrypted Portable Backup & Config Pack Export/Import** | Move passphrase-encrypted history backups and settings cleanly between PCs. |
-| 142 | **Idle Memory Trim, Sleep/Wake Re-Verify, Headless CLI & MSI/Portable Packaging** | Frees SQLite caches on hide (`PRAGMA shrink_memory`), restores clipboard listening after sleep, supports scripted `--status`/`--list`/`--search`/`--instance`/`--db` modes, and ships as per-user WiX v5 MSI or portable ZIP with `SHA256SUMS.txt`. |
+| 124 | **Clipboard Sessions (`AUTOINCREMENT` IDs)** | Save named snapshots of clips and browse them separately from live history. |
+| 125 | **Form-Fill Paste Queue (Max 20)** | Queue ordered items (`Q` / `Ctrl+Enter`) with explicit `Y` (*Mark Pasted*) / `K` (*Skip*) confirmation when paste outcome is unclear. |
+| 126 | **Local Templates** | Reusable snippets with `{{date}}`, `{{time}}`, `{{clip}}`, `{{var}}`, defaults, choices, and per-app scoping. |
+| 127 | **Template `@mention` Autocomplete & Cursor Hint** | Type `@` inside the template editor to insert variables and control final caret placement after paste. |
+| 128 | **Ad-Hoc Inline Placeholder Filler** | Fill `{{name}}` / `[PLACEHOLDER]` prompts straight from the Preview Panel without saving a template first. |
+| 129 | **Lightweight Workspaces (Max 5) & Global Item Toggle** | Separate *Personal*, *Work*, and *Client* in one SQLite DB (invisible when only 1 exists), with a *Global* toggle for shared Pins/Templates. |
+| 130 | **Presentation / Clean Mode** | Hide older history and sensitive clips instantly during screen sharing without deleting data. |
+| 131 | **Multi-Select Merge Text & Selection Stats** | Select multiple clips to merge them together or view combined counts/stats. |
+| 132 | **Multi-Select 2-Color WCAG Contrast Ratio** | Pick two color clips together to compute their WCAG contrast ratio immediately. |
+| 133 | **Paste Specific Clipboard Format** | Inspect all formats inside a clip (`HTML`, `RTF`, `Plain`, `PNG`/`DIB`) and paste only the one you want. |
+| 134 | **Paste as File & Copy-Only OLE Drag-Out (`15 min` TTL)** | Materialize clips as files for Explorer/chat paste or drag directly out of Clipvaz safely. |
+| 135 | **Self-Copy Guard Ring** | Prevents Clipvaz's own paste and conversion outputs from triggering duplicate captures. |
+| 136 | **LAN QR Share (Send & Receive)** | Share over local Wi-Fi via ephemeral QR link (`180 s` TTL, extendable) with HTTP Range streaming for larger files. |
+| 137 | **Optional BYOK AI Adapter** | Opt-in Rewrite & Summary via OpenAI-compatible endpoints or local Ollama/LM Studio (`allow_private_ips` toggle); blocks sensitive items. |
+| 138 | **Daemon-Owned Bounded Egress** | All link previews, threat feeds, and AI requests enforce size/timeout limits with no open redirects. |
+| 139 | **Hotkey Preset Switcher & Recoverable `Win+V` Override** | Change the global popup shortcut in Settings; restore Windows' default `Win+V` cleanly on uninstall. |
+| 140 | **Launch at Windows Startup Toggle** | Opt in to automatic launch when signing into Windows (`HKCU\...\Run`). |
+| 141 | **Retention Policy, Storage Quota & Manual Prune** | Configure text/media retention days, max items, and MB quota with on-demand pruning. |
+| 142 | **Health Report, SQLite `VACUUM`, Repair FTS5 & Clear Cache** | Diagnose DB health, shrink database size, rebuild search indexes (`--repair-fts`), and clear temp files. |
+| 143 | **Encrypted Portable Backup & Config Pack Export/Import** | Move passphrase-encrypted history backups and settings cleanly between PCs. |
+| 144 | **Idle Memory Trim, Sleep/Wake Re-Verify, Headless CLI & MSI/Portable Packaging** | Frees SQLite caches on hide (`PRAGMA shrink_memory`), restores clipboard listening after sleep, supports scripted `--status`/`--list`/`--search`/`--instance`/`--db` modes, and ships as per-user WiX v5 MSI or portable ZIP with `SHA256SUMS.txt`. |

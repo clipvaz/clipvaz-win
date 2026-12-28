@@ -527,14 +527,250 @@ fn eval_gt_command(cmd_raw: &str, rand: &[u8; 32], epoch_ms: u64) -> SearchComma
                 }
             }
         }
+        "doy" => eval_doy_command(cmd_raw, epoch_ms),
+        "date" => eval_date_calc_command(cmd_raw, epoch_ms),
+        "datediff" => eval_date_diff_command(cmd_raw),
         _ => SearchCommandResult {
             title: format!("Unknown command: /{cmd}"),
-            subtitle: "Try: /uuid  /pass 20  /note  /chmod 755  /ip  /http  /epoch  /slug"
-                .to_owned(),
+            subtitle:
+                "Try: /uuid  /pass 20  /note  /date  /datediff  /doy  /chmod 755  /ip  /epoch"
+                    .to_owned(),
             output: String::new(),
             is_sensitive: false,
             action: CommandAction::PasteText,
         },
+    }
+}
+
+fn today_ymd_from_epoch_ms(epoch_ms: u64) -> (i32, u32, u32) {
+    let days = (epoch_ms / 86_400_000) as i64;
+    let (y, m, d) = crate::context_tools::civil_from_days(days);
+    (y as i32, m, d)
+}
+
+fn eval_doy_command(cmd_raw: &str, epoch_ms: u64) -> SearchCommandResult {
+    let rest = cmd_rest(cmd_raw);
+    let ymd = if rest.is_empty() {
+        Some(today_ymd_from_epoch_ms(epoch_ms))
+    } else {
+        crate::daily_tools::parse_strict_iso_ymd(rest)
+    };
+    let Some((y, m, d)) = ymd else {
+        return SearchCommandResult {
+            title: "Day of Year".to_owned(),
+            subtitle: "Example: /doy  or  /doy 2026-12-28".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let Some(meta) = crate::daily_tools::date_meta(y, m, d) else {
+        return SearchCommandResult {
+            title: "Invalid date".to_owned(),
+            subtitle: "Use YYYY-MM-DD".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let total_year_days = if meta.is_leap_year { 366 } else { 365 };
+    let leap = if meta.is_leap_year { "Leap" } else { "Common" };
+    let out = format!(
+        "Day {}/{total_year_days} · {}-W{:02} · Q{}",
+        meta.day_of_year, meta.iso_week_year, meta.iso_week, meta.quarter
+    );
+    SearchCommandResult {
+        title: format!("{y:04}-{m:02}-{d:02} → {out}"),
+        subtitle: format!(
+            "{leap} year · {} days in month · Enter to paste",
+            meta.days_in_month
+        ),
+        output: out,
+        is_sensitive: false,
+        action: CommandAction::PasteText,
+    }
+}
+
+fn eval_date_calc_command(cmd_raw: &str, epoch_ms: u64) -> SearchCommandResult {
+    let rest = cmd_rest(cmd_raw);
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return SearchCommandResult {
+            title: "Date Calculator".to_owned(),
+            subtitle: "Example: /date 2025-01-31 +1m 2d  or  /date -2w 3d".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    }
+    let (start, unit_tokens) =
+        if let Some(parsed) = crate::daily_tools::parse_strict_iso_ymd(tokens[0]) {
+            (parsed, &tokens[1..])
+        } else {
+            (today_ymd_from_epoch_ms(epoch_ms), &tokens[..])
+        };
+    let mut years = 0i32;
+    let mut months = 0i32;
+    let mut weeks = 0i32;
+    let mut days = 0i32;
+    let mut parsed_any = false;
+    for tok in unit_tokens {
+        let mut s = tok.to_ascii_lowercase();
+        let mut sign = 1i32;
+        if let Some(stripped) = s.strip_prefix('-') {
+            sign = -1;
+            s = stripped.to_owned();
+        } else if let Some(stripped) = s.strip_prefix('+') {
+            s = stripped.to_owned();
+        }
+        if s.len() < 2 {
+            return SearchCommandResult {
+                title: format!("Invalid offset token: {tok}"),
+                subtitle: "Example: /date 2025-01-31 +1m -2d  (units: y m w d)".to_owned(),
+                output: String::new(),
+                is_sensitive: false,
+                action: CommandAction::PasteText,
+            };
+        }
+        let (num_str, unit) = s.split_at(s.len() - 1);
+        let Ok(n) = num_str.parse::<i32>() else {
+            return SearchCommandResult {
+                title: format!("Invalid offset token: {tok}"),
+                subtitle: "Example: /date 2025-01-31 +1m -2d  (units: y m w d)".to_owned(),
+                output: String::new(),
+                is_sensitive: false,
+                action: CommandAction::PasteText,
+            };
+        };
+        let delta = n.clamp(0, 10_000) * sign;
+        match unit {
+            "y" => years = years.saturating_add(delta),
+            "m" => months = months.saturating_add(delta),
+            "w" => weeks = weeks.saturating_add(delta),
+            "d" => days = days.saturating_add(delta),
+            _ => {
+                return SearchCommandResult {
+                    title: format!("Unknown unit in: {tok}"),
+                    subtitle: "Use y, m, w, or d · Example: /date 2025-01-31 +1m -2d".to_owned(),
+                    output: String::new(),
+                    is_sensitive: false,
+                    action: CommandAction::PasteText,
+                };
+            }
+        }
+        parsed_any = true;
+    }
+    if !parsed_any {
+        return SearchCommandResult {
+            title: "Date Calculator".to_owned(),
+            subtitle: "Example: /date 2025-01-31 +1m -2d  or  /date -2w 3d".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    }
+    let Some(res) = crate::daily_tools::add_date_deltas(start, years, months, weeks, days) else {
+        return SearchCommandResult {
+            title: "Date out of range".to_owned(),
+            subtitle: "Example: /date 2025-01-31 +1m 2d".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let trace = res
+        .steps
+        .iter()
+        .map(|s| format!("{}={}", s.label, s.resulting_date))
+        .collect::<Vec<_>>()
+        .join(" → ");
+    SearchCommandResult {
+        title: format!(
+            "{} ({}) · DOY {} · {}-W{:02}",
+            res.result_date,
+            res.weekday,
+            res.meta.day_of_year,
+            res.meta.iso_week_year,
+            res.meta.iso_week
+        ),
+        subtitle: format!(
+            "{} workdays · {} weekend · {trace}",
+            res.business_days, res.weekend_days
+        ),
+        output: res.result_date,
+        is_sensitive: false,
+        action: CommandAction::PasteText,
+    }
+}
+
+fn eval_date_diff_command(cmd_raw: &str) -> SearchCommandResult {
+    let mut parts = cmd_rest(cmd_raw).split_whitespace();
+    let (Some(a_str), Some(b_str)) = (parts.next(), parts.next()) else {
+        return SearchCommandResult {
+            title: "Date Difference Calculator".to_owned(),
+            subtitle: "Example: /datediff 2024-01-01 2026-05-10".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let (Some(a), Some(b)) = (
+        crate::daily_tools::parse_strict_iso_ymd(a_str),
+        crate::daily_tools::parse_strict_iso_ymd(b_str),
+    ) else {
+        return SearchCommandResult {
+            title: "Invalid date format".to_owned(),
+            subtitle: "Use YYYY-MM-DD YYYY-MM-DD".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let Some(res) = crate::daily_tools::diff_dates(a, b) else {
+        return SearchCommandResult {
+            title: "Could not compute difference".to_owned(),
+            subtitle: "Check both dates are valid Gregorian dates".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        };
+    };
+    let out = format!(
+        "{}y {}m {}d ({} days, {}w {}d, {}h, {}m, {} workdays, {} weekend)",
+        res.years,
+        res.months,
+        res.days,
+        res.total_days,
+        res.total_weeks,
+        res.rem_days,
+        res.total_hours,
+        res.total_minutes,
+        res.business_days,
+        res.weekend_days
+    );
+    let ms_summary = res.milestones.join(" · ");
+    let wd_summary = format!(
+        "M{} Tu{} W{} Th{} F{} Sa{} Su{}",
+        res.weekday_counts[0],
+        res.weekday_counts[1],
+        res.weekday_counts[2],
+        res.weekday_counts[3],
+        res.weekday_counts[4],
+        res.weekday_counts[5],
+        res.weekday_counts[6]
+    );
+    SearchCommandResult {
+        title: format!(
+            "{}y {}m {}d ({} days · {}h)",
+            res.years, res.months, res.days, res.total_days, res.total_hours
+        ),
+        subtitle: format!(
+            "{}w {}d · {} workdays · {} leap yrs · {wd_summary} · {ms_summary}",
+            res.total_weeks, res.rem_days, res.business_days, res.leap_years_in_range
+        ),
+        output: out,
+        is_sensitive: false,
+        action: CommandAction::PasteText,
     }
 }
 
@@ -2227,5 +2463,31 @@ mod tests {
         assert!(parse_simple_regex("[z-a]").is_err());
         assert!(parse_simple_regex("[\u{0}-\u{10FFFF}]").is_err());
         assert!(parse_simple_regex("[a-z0-9_]").is_ok());
+    }
+
+    #[test]
+    fn date_commands_evaluate_offline() {
+        let seed = [0x42u8; 32];
+        let now_ms = 1_766_900_000_000;
+        let doy = eval_search_bar_command("/doy 2024-12-31", &seed, now_ms).unwrap();
+        assert!(doy.output.contains("Day 366/366"));
+        assert!(doy.output.contains("2025-W01"));
+        assert!(doy.output.contains("Q4"));
+
+        let calc = eval_search_bar_command("/date 2025-01-31 +1m 2d", &seed, now_ms).unwrap();
+        assert_eq!(calc.output, "2025-03-02");
+        // Mixed signs (+1m -2d) must apply per unit, not flip the whole expression.
+        let mixed = eval_search_bar_command("/date 2026-01-01 +1m -2d", &seed, now_ms).unwrap();
+        assert_eq!(mixed.output, "2026-01-30");
+        // Invalid offset token returns empty output with actionable message.
+        let bad = eval_search_bar_command("/date 2026-01-01 foo", &seed, now_ms).unwrap();
+        assert!(bad.output.is_empty());
+
+        let diff =
+            eval_search_bar_command("/datediff 2026-01-01 2024-01-01", &seed, now_ms).unwrap();
+        assert!(diff.output.starts_with("2y 0m 0d"));
+        assert!(diff.output.contains("h, "));
+        assert!(diff.subtitle.contains("anniversary"));
+        assert!(diff.subtitle.contains("M"));
     }
 }

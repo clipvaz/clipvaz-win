@@ -31,13 +31,23 @@ impl ActiveConvertUiState {
                 } else {
                     let delta =
                         format_size_delta(self.status.original_bytes, self.status.output_bytes);
+                    let meta_note = if matches!(
+                        self.kind,
+                        WireConvertKind::ImageStripAiLabels
+                            | WireConvertKind::ImageStripAllMetadata
+                    ) || self.status.stage.contains("watermark")
+                    {
+                        " • meta only (no watermark)"
+                    } else {
+                        ""
+                    };
                     Some(if self.status.output_paths.len() > 1 {
                         format!(
-                            "{delta} ({} files) • Copied",
+                            "{delta} ({} files) • Copied{meta_note}",
                             self.status.output_paths.len()
                         )
                     } else {
-                        format!("{delta} • Copied")
+                        format!("{delta} • Copied{meta_note}")
                     })
                 }
             }
@@ -179,5 +189,30 @@ mod tests {
             Some(WireConvertKind::AudioToM4a),
         );
         assert_eq!(ranked_aud[0], WireConvertKind::AudioToM4a);
+    }
+
+    #[test]
+    fn image_metadata_strip_result_bar_includes_watermark_disclaimer() {
+        let ui = ActiveConvertUiState {
+            job_id: 99,
+            clip_id: 3,
+            original_path: "C:\\a.png".to_owned(),
+            kind: WireConvertKind::ImageStripAiLabels,
+            status: WireConvertStatus {
+                job_id: 99,
+                state: WireConvertState::Done,
+                percent: 100,
+                stage: "Done (metadata only; pixel watermarks untouched)".to_owned(),
+                error: None,
+                output_paths: vec!["C:\\tmp\\a-no-ai-meta.png".to_owned()],
+                text_payload: None,
+                original_bytes: 100_000,
+                output_bytes: 98_000,
+                bundled_zip: false,
+            },
+        };
+        let bar = ui.result_bar_text().unwrap();
+        assert!(bar.contains("meta only"));
+        assert!(bar.contains("watermark"));
     }
 }

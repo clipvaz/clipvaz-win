@@ -893,10 +893,87 @@ pub struct DateContextInfo {
     pub working_days: i64,
     pub plus_7d: String,
     pub plus_30d: String,
+    pub meta: DateMeta,
 }
 
-/// Computes weekday, relative day diff, working days (Mon–Fri), and `+7d`/`+30d` for `YYYY-MM-DD`.
-pub fn inspect_iso_date(raw: &str, today_ymd: (i32, u32, u32)) -> Option<DateContextInfo> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateMeta {
+    pub day_of_year: u32,
+    pub iso_week_year: i32,
+    pub iso_week: u32,
+    pub quarter: u32,
+    pub days_in_month: u32,
+    pub is_leap_year: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateCalcStep {
+    pub label: String,
+    pub resulting_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateCalcResult {
+    pub start_date: String,
+    pub result_date: String,
+    pub weekday: &'static str,
+    pub total_days: i64,
+    pub business_days: i64,
+    pub weekend_days: i64,
+    pub meta: DateMeta,
+    pub steps: Vec<DateCalcStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateDiffResult {
+    pub start_date: String,
+    pub end_date: String,
+    pub years: i32,
+    pub months: u32,
+    pub days: u32,
+    pub total_days: i64,
+    pub total_weeks: i64,
+    pub rem_days: i64,
+    pub total_hours: i64,
+    pub total_minutes: i64,
+    pub business_days: i64,
+    pub weekend_days: i64,
+    /// Counts for `[Mon, Tue, Wed, Thu, Fri, Sat, Sun]`.
+    pub weekday_counts: [i64; 7],
+    pub leap_years_in_range: u32,
+    pub milestones: Vec<String>,
+}
+
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn parse_strict_iso_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     let s = raw.trim();
     let s = s.get(..10).unwrap_or(s);
     if s.len() != 10 || s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
@@ -905,24 +982,267 @@ pub fn inspect_iso_date(raw: &str, today_ymd: (i32, u32, u32)) -> Option<DateCon
     let y: i32 = s[..4].parse().ok()?;
     let m: u32 = s[5..7].parse().ok()?;
     let d: u32 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
         return None;
     }
+    Some((y, m, d))
+}
+
+fn weekday_idx(days: i64) -> usize {
+    (days + 3).rem_euclid(7) as usize
+}
+
+/// Computes DOY, ISO 8601 week/year, quarter, days-in-month, and leap status.
+pub fn date_meta(y: i32, m: u32, d: u32) -> Option<DateMeta> {
+    let dim = days_in_month(y, m);
+    if dim == 0 || d == 0 || d > dim {
+        return None;
+    }
+    let days = crate::context_tools::days_from_civil(i64::from(y), m, d);
+    let jan1 = crate::context_tools::days_from_civil(i64::from(y), 1, 1);
+    let day_of_year = (days - jan1 + 1) as u32;
+    let wd = weekday_idx(days) as i64;
+    let thursday = days + (3 - wd);
+    let (iso_y64, _, _) = crate::context_tools::civil_from_days(thursday);
+    let iso_jan1 = crate::context_tools::days_from_civil(iso_y64, 1, 1);
+    let iso_week = ((thursday - iso_jan1) / 7 + 1) as u32;
+    let quarter = (m - 1) / 3 + 1;
+    Some(DateMeta {
+        day_of_year,
+        iso_week_year: iso_y64 as i32,
+        iso_week,
+        quarter,
+        days_in_month: dim,
+        is_leap_year: is_leap_year(y),
+    })
+}
+
+/// Computes weekday counts `[Mon..=Sun]` over `(lo, hi]` in O(1) time.
+fn weekday_counts_span(lo: i64, hi: i64) -> [i64; 7] {
+    let span = (hi - lo).max(0);
+    let full_weeks = span / 7;
+    let rem = span % 7;
+    let mut counts = [full_weeks; 7];
+    for k in 1..=rem {
+        counts[weekday_idx(lo + k)] += 1;
+    }
+    counts
+}
+
+fn shift_years_clamped(y: i32, m: u32, d: u32, delta_y: i32) -> Option<(i32, u32, u32)> {
+    let ny = y.checked_add(delta_y)?;
+    if !(-9999..=9999).contains(&ny) {
+        return None;
+    }
+    let nd = d.min(days_in_month(ny, m));
+    Some((ny, m, nd))
+}
+
+fn shift_months_clamped(y: i32, m: u32, d: u32, delta_m: i32) -> Option<(i32, u32, u32)> {
+    let total_m = i64::from(y) * 12 + i64::from(m - 1) + i64::from(delta_m);
+    let ny = total_m.div_euclid(12);
+    let nm = (total_m.rem_euclid(12) + 1) as u32;
+    if !(-9999..=9999).contains(&ny) {
+        return None;
+    }
+    let ny = ny as i32;
+    let nd = d.min(days_in_month(ny, nm));
+    Some((ny, nm, nd))
+}
+
+/// Adds or subtracts signed `(years, months, weeks, days)` strictly in order `Y -> M -> W -> D`
+/// with month-end and leap-year clamping (supports mixed signs like `+1m -2d`).
+pub fn add_date_deltas(
+    start: (i32, u32, u32),
+    years: i32,
+    months: i32,
+    weeks: i32,
+    days: i32,
+) -> Option<DateCalcResult> {
+    let (sy, sm, sd) = start;
+    if !(1..=12).contains(&sm) || sd == 0 || sd > days_in_month(sy, sm) {
+        return None;
+    }
+    let mut cur = start;
+    let mut steps = Vec::new();
+    let fmt_signed = |n: i32, unit: char| {
+        if n > 0 {
+            format!("+{n}{unit}")
+        } else {
+            format!("{n}{unit}")
+        }
+    };
+
+    if years != 0 {
+        cur = shift_years_clamped(cur.0, cur.1, cur.2, years)?;
+        steps.push(DateCalcStep {
+            label: fmt_signed(years, 'y'),
+            resulting_date: format!("{:04}-{:02}-{:02}", cur.0, cur.1, cur.2),
+        });
+    }
+    if months != 0 {
+        cur = shift_months_clamped(cur.0, cur.1, cur.2, months)?;
+        steps.push(DateCalcStep {
+            label: fmt_signed(months, 'm'),
+            resulting_date: format!("{:04}-{:02}-{:02}", cur.0, cur.1, cur.2),
+        });
+    }
+    let mut cur_days = crate::context_tools::days_from_civil(i64::from(cur.0), cur.1, cur.2);
+    if weeks != 0 {
+        let dw = i64::from(weeks) * 7;
+        cur_days = cur_days.checked_add(dw)?;
+        let (wy, wm, wd) = crate::context_tools::civil_from_days(cur_days);
+        cur = (wy as i32, wm, wd);
+        steps.push(DateCalcStep {
+            label: fmt_signed(weeks, 'w'),
+            resulting_date: format!("{:04}-{:02}-{:02}", cur.0, cur.1, cur.2),
+        });
+    }
+    if days != 0 {
+        let dd = i64::from(days);
+        cur_days = cur_days.checked_add(dd)?;
+        let (dy, dm, dd_day) = crate::context_tools::civil_from_days(cur_days);
+        cur = (dy as i32, dm, dd_day);
+        steps.push(DateCalcStep {
+            label: fmt_signed(days, 'd'),
+            resulting_date: format!("{:04}-{:02}-{:02}", cur.0, cur.1, cur.2),
+        });
+    }
+    let start_days = crate::context_tools::days_from_civil(i64::from(sy), sm, sd);
+    let (lo, hi) = if start_days <= cur_days {
+        (start_days, cur_days)
+    } else {
+        (cur_days, start_days)
+    };
+    let wc = weekday_counts_span(lo, hi);
+    let business_days = wc[..5].iter().sum();
+    let weekend_days = wc[5..].iter().sum();
+    let meta = date_meta(cur.0, cur.1, cur.2)?;
+    Some(DateCalcResult {
+        start_date: format!("{sy:04}-{sm:02}-{sd:02}"),
+        result_date: format!("{:04}-{:02}-{:02}", cur.0, cur.1, cur.2),
+        weekday: WEEKDAY_NAMES[weekday_idx(cur_days)],
+        total_days: cur_days - start_days,
+        business_days,
+        weekend_days,
+        meta,
+        steps,
+    })
+}
+
+/// Adds or subtracts `(years, months, weeks, days)` strictly in order `Y -> M -> W -> D`
+/// with month-end and leap-year clamping.
+pub fn add_date_units(
+    start: (i32, u32, u32),
+    subtract: bool,
+    years: i32,
+    months: i32,
+    weeks: i32,
+    days: i32,
+) -> Option<DateCalcResult> {
+    let sign = if subtract { -1 } else { 1 };
+    add_date_deltas(
+        start,
+        years.checked_mul(sign)?,
+        months.checked_mul(sign)?,
+        weeks.checked_mul(sign)?,
+        days.checked_mul(sign)?,
+    )
+}
+
+/// Computes order-independent calendar difference, O(1) business/weekday counts,
+/// leap years touched, and upcoming milestones between two valid Gregorian dates.
+pub fn diff_dates(a: (i32, u32, u32), b: (i32, u32, u32)) -> Option<DateDiffResult> {
+    if !(1..=12).contains(&a.1)
+        || a.2 == 0
+        || a.2 > days_in_month(a.0, a.1)
+        || !(1..=12).contains(&b.1)
+        || b.2 == 0
+        || b.2 > days_in_month(b.0, b.1)
+    {
+        return None;
+    }
+    let da = crate::context_tools::days_from_civil(i64::from(a.0), a.1, a.2);
+    let db = crate::context_tools::days_from_civil(i64::from(b.0), b.1, b.2);
+    let ((early, lo), (late, hi)) = if da <= db {
+        ((a, da), (b, db))
+    } else {
+        ((b, db), (a, da))
+    };
+
+    // Exact calendar Y/M/D breakdown advancing from `early` without overshooting `late`.
+    let mut years = (late.0 - early.0).max(0);
+    let mut anchor = shift_years_clamped(early.0, early.1, early.2, years)?;
+    if crate::context_tools::days_from_civil(i64::from(anchor.0), anchor.1, anchor.2) > hi {
+        years = years.saturating_sub(1);
+        anchor = shift_years_clamped(early.0, early.1, early.2, years)?;
+    }
+    let mut months = 0u32;
+    for _ in 0..12 {
+        let next = shift_months_clamped(anchor.0, anchor.1, anchor.2, (months + 1) as i32)?;
+        if crate::context_tools::days_from_civil(i64::from(next.0), next.1, next.2) <= hi {
+            months += 1;
+        } else {
+            break;
+        }
+    }
+    let after_ym = shift_months_clamped(anchor.0, anchor.1, anchor.2, months as i32)?;
+    let after_ym_days =
+        crate::context_tools::days_from_civil(i64::from(after_ym.0), after_ym.1, after_ym.2);
+    let days = (hi - after_ym_days).max(0) as u32;
+
+    let total_days = hi - lo;
+    let wc = weekday_counts_span(lo, hi);
+    let business_days = wc[..5].iter().sum();
+    let weekend_days = wc[5..].iter().sum();
+
+    let mut leap_years_in_range = 0u32;
+    for yr in early.0..=late.0 {
+        if is_leap_year(yr) {
+            let feb29 = crate::context_tools::days_from_civil(i64::from(yr), 2, 29);
+            if feb29 > lo && feb29 <= hi {
+                leap_years_in_range += 1;
+            }
+        }
+    }
+
+    let next_1000 = ((total_days / 1000) + 1) * 1000;
+    let ms_1000_date = format_civil(lo + next_1000);
+    let next_anniv = shift_years_clamped(early.0, early.1, early.2, years + 1)
+        .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"))
+        .unwrap_or_default();
+    let mut milestones = vec![format!("Day {next_1000}: {ms_1000_date}")];
+    if !next_anniv.is_empty() {
+        milestones.push(format!("{}y anniversary: {next_anniv}", years + 1));
+    }
+
+    Some(DateDiffResult {
+        start_date: format!("{:04}-{:02}-{:02}", early.0, early.1, early.2),
+        end_date: format!("{:04}-{:02}-{:02}", late.0, late.1, late.2),
+        years,
+        months,
+        days,
+        total_days,
+        total_weeks: total_days / 7,
+        rem_days: total_days % 7,
+        total_hours: total_days.saturating_mul(24),
+        total_minutes: total_days.saturating_mul(1440),
+        business_days,
+        weekend_days,
+        weekday_counts: wc,
+        leap_years_in_range,
+        milestones,
+    })
+}
+
+/// Computes weekday, relative day diff, O(1) working days (Mon–Fri), `+7d`/`+30d`, and DOY/ISO metadata for `YYYY-MM-DD`.
+pub fn inspect_iso_date(raw: &str, today_ymd: (i32, u32, u32)) -> Option<DateContextInfo> {
+    let (y, m, d) = parse_strict_iso_ymd(raw)?;
     let target_days = crate::context_tools::days_from_civil(i64::from(y), m, d);
     let today_days =
         crate::context_tools::days_from_civil(i64::from(today_ymd.0), today_ymd.1, today_ymd.2);
     let diff = target_days - today_days;
-    // 1970-01-01 was Thursday (index 3 when Mon=0..Sun=6)
-    let wd_idx = (target_days + 3).rem_euclid(7) as usize;
-    let weekday = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-    ][wd_idx];
+    let weekday = WEEKDAY_NAMES[weekday_idx(target_days)];
     let relative = match diff {
         0 => "Today".to_owned(),
         1 => "Tomorrow".to_owned(),
@@ -933,25 +1253,20 @@ pub fn inspect_iso_date(raw: &str, today_ymd: (i32, u32, u32)) -> Option<DateCon
     let working_days = count_working_days(today_days, target_days);
     let plus_7d = format_civil(target_days + 7);
     let plus_30d = format_civil(target_days + 30);
+    let meta = date_meta(y, m, d)?;
     Some(DateContextInfo {
         weekday,
         relative,
         working_days,
         plus_7d,
         plus_30d,
+        meta,
     })
 }
 
 fn count_working_days(a: i64, b: i64) -> i64 {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let span = (hi - lo).min(3660); // bounded loop
-    let mut wd = 0i64;
-    for day in lo + 1..=lo + span {
-        let wd_idx = (day + 3).rem_euclid(7);
-        if wd_idx < 5 {
-            wd += 1;
-        }
-    }
+    let wd: i64 = weekday_counts_span(lo, hi)[..5].iter().sum();
     if a <= b { wd } else { -wd }
 }
 
@@ -1282,5 +1597,61 @@ mod tests {
             "-5\n2\n3.5\n10"
         );
         assert_eq!(sort_numbers("10, 2, 100", false).unwrap(), "100, 10, 2");
+    }
+
+    #[test]
+    fn date_engine_clamping_meta_and_o1_diff_work() {
+        assert!(parse_strict_iso_ymd("2025-02-30").is_none());
+        assert!(parse_strict_iso_ymd("2025-13-01").is_none());
+
+        let m_leap = date_meta(2024, 12, 31).unwrap();
+        assert_eq!(m_leap.day_of_year, 366);
+        assert!(m_leap.is_leap_year);
+        assert_eq!(m_leap.quarter, 4);
+        assert_eq!(m_leap.days_in_month, 31);
+        assert_eq!((m_leap.iso_week_year, m_leap.iso_week), (2025, 1));
+
+        assert_eq!(
+            add_date_units((2025, 1, 31), false, 0, 1, 0, 0)
+                .unwrap()
+                .result_date,
+            "2025-02-28"
+        );
+        assert_eq!(
+            add_date_units((2024, 1, 31), false, 0, 1, 0, 0)
+                .unwrap()
+                .result_date,
+            "2024-02-29"
+        );
+        assert_eq!(
+            add_date_units((2024, 2, 29), false, 1, 0, 0, 0)
+                .unwrap()
+                .result_date,
+            "2025-02-28"
+        );
+        let chained = add_date_units((2024, 1, 31), false, 1, 1, 1, 2).unwrap();
+        assert_eq!(chained.steps.len(), 4);
+        assert_eq!(chained.steps[0].label, "+1y");
+        assert_eq!(chained.steps[1].label, "+1m");
+        assert_eq!(chained.steps[2].label, "+1w");
+        assert_eq!(chained.steps[3].label, "+2d");
+
+        // Order-independent diff.
+        let fwd = diff_dates((2024, 2, 1), (2026, 5, 10)).unwrap();
+        let rev = diff_dates((2026, 5, 10), (2024, 2, 1)).unwrap();
+        assert_eq!(fwd, rev);
+        assert_eq!((fwd.years, fwd.months, fwd.days), (2, 3, 9));
+        assert_eq!(fwd.business_days + fwd.weekend_days, fwd.total_days);
+        assert_eq!(fwd.weekday_counts.iter().sum::<i64>(), fwd.total_days);
+        assert_eq!(fwd.leap_years_in_range, 1);
+
+        // 50-year O(1) span without 3660-day cap truncation.
+        let span50 = diff_dates((2000, 1, 1), (2050, 1, 1)).unwrap();
+        assert_eq!(span50.years, 50);
+        assert_eq!(
+            span50.business_days + span50.weekend_days,
+            span50.total_days
+        );
+        assert!(span50.total_days > 18_260);
     }
 }

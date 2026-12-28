@@ -197,7 +197,8 @@ pub fn parse_obj(text: &str) -> Option<Mesh3D> {
     })
 }
 
-/// Parses a glTF 2.0 binary (`.glb`) file's first mesh primitive (`POSITION` + optional `indices`).
+/// Parses all glTF 2.0 binary (`.glb`) mesh primitives (`POSITION` + optional `indices`)
+/// strictly within `MAX_3D_VERTICES` and `MAX_3D_TRIANGLES`.
 pub fn parse_glb(bytes: &[u8]) -> Option<Mesh3D> {
     // GLB header (12 bytes): magic "glTF" (0x46546C67), version 2, total length.
     if bytes.len() < 28 || &bytes[0..4] != b"glTF" {
@@ -229,78 +230,162 @@ pub fn parse_glb(bytes: &[u8]) -> Option<Mesh3D> {
     }
     let bin = &bytes[bin_start..bin_end];
 
-    let pos_acc = find_json_u32_after(json_str, "\"POSITION\"")? as usize;
-    let idx_acc = find_json_u32_after(json_str, "\"indices\"").map(|v| v as usize);
     let accessors = parse_json_object_array(json_str, "\"accessors\"")?;
     let views = parse_json_object_array(json_str, "\"bufferViews\"")?;
 
-    // Decode POSITION accessor (`VEC3` f32, componentType 5126).
-    let pos_obj = accessors.get(pos_acc)?;
-    if find_json_u32_after(pos_obj, "\"componentType\"") != Some(5126) {
-        return None;
+    // Collect every `"POSITION"` accessor paired with its primitive's optional `"indices"` accessor.
+    let mut prim_specs: Vec<(usize, Option<usize>)> = Vec::new();
+    if let Some(meshes) = parse_json_object_array(json_str, "\"meshes\"") {
+        for mesh_obj in meshes {
+            if let Some(prims) = parse_json_object_array(mesh_obj, "\"primitives\"") {
+                for prim_obj in prims {
+                    if let Some(pos_acc) = find_json_u32_after(prim_obj, "\"POSITION\"") {
+                        let idx_acc =
+                            find_json_u32_after(prim_obj, "\"indices\"").map(|v| v as usize);
+                        prim_specs.push((pos_acc as usize, idx_acc));
+                    }
+                }
+            }
+        }
     }
-    let v_count = (find_json_u32_after(pos_obj, "\"count\"")? as usize).min(MAX_3D_VERTICES);
-    let pos_bv_idx = find_json_u32_after(pos_obj, "\"bufferView\"")? as usize;
-    let pos_acc_off = find_json_u32_after(pos_obj, "\"byteOffset\"").unwrap_or(0) as usize;
-    let pos_bv = views.get(pos_bv_idx)?;
-    let pos_bv_off = find_json_u32_after(pos_bv, "\"byteOffset\"").unwrap_or(0) as usize;
-    let pos_stride = find_json_u32_after(pos_bv, "\"byteStride\"")
-        .unwrap_or(12)
-        .max(12) as usize;
-
-    let mut vertices = Vec::with_capacity(v_count);
-    for i in 0..v_count {
-        let off = pos_bv_off
-            .checked_add(pos_acc_off)?
-            .checked_add(i.checked_mul(pos_stride)?)?;
-        let v = read_vec3_le(bin, off)?;
-        vertices.push(v);
+    if prim_specs.is_empty() {
+        let pos_acc = find_json_u32_after(json_str, "\"POSITION\"")? as usize;
+        let idx_acc = find_json_u32_after(json_str, "\"indices\"").map(|v| v as usize);
+        prim_specs.push((pos_acc, idx_acc));
     }
 
+    let mut vertices = Vec::new();
     let mut triangles = Vec::new();
-    if let Some(ia) = idx_acc
-        && let Some(idx_obj) = accessors.get(ia)
-    {
-        let comp = find_json_u32_after(idx_obj, "\"componentType\"")?;
-        let i_count =
-            (find_json_u32_after(idx_obj, "\"count\"")? as usize).min(MAX_3D_TRIANGLES * 3);
-        let idx_bv_idx = find_json_u32_after(idx_obj, "\"bufferView\"")? as usize;
-        let idx_acc_off = find_json_u32_after(idx_obj, "\"byteOffset\"").unwrap_or(0) as usize;
-        let idx_bv = views.get(idx_bv_idx)?;
-        let idx_bv_off = find_json_u32_after(idx_bv, "\"byteOffset\"").unwrap_or(0) as usize;
-        let base = idx_bv_off.checked_add(idx_acc_off)?;
-        let mut raw_idx = Vec::with_capacity(i_count);
-        for k in 0..i_count {
-            let val = match comp {
-                5123 => {
-                    let o = base.checked_add(k * 2)?;
-                    u32::from(u16::from_le_bytes([*bin.get(o)?, *bin.get(o + 1)?]))
-                }
-                5125 => {
-                    let o = base.checked_add(k * 4)?;
-                    u32::from_le_bytes([
-                        *bin.get(o)?,
-                        *bin.get(o + 1)?,
-                        *bin.get(o + 2)?,
-                        *bin.get(o + 3)?,
-                    ])
-                }
-                _ => return None,
-            };
-            raw_idx.push(val);
+
+    for (pos_acc, idx_acc) in prim_specs {
+        if vertices.len() >= MAX_3D_VERTICES || triangles.len() >= MAX_3D_TRIANGLES {
+            break;
         }
-        let vlen = vertices.len() as u32;
-        for tri in raw_idx.as_chunks::<3>().0 {
-            if tri[0] < vlen && tri[1] < vlen && tri[2] < vlen {
-                triangles.push(*tri);
-            }
+        let Some(pos_obj) = accessors.get(pos_acc) else {
+            continue;
+        };
+        if find_json_u32_after(pos_obj, "\"componentType\"") != Some(5126) {
+            continue;
         }
-    } else {
-        for i in (0..vertices.len().saturating_sub(2)).step_by(3) {
-            if triangles.len() >= MAX_3D_TRIANGLES {
+        let Some(raw_v_count) = find_json_u32_after(pos_obj, "\"count\"") else {
+            continue;
+        };
+        let remaining_v = MAX_3D_VERTICES - vertices.len();
+        let v_count = (raw_v_count as usize).min(remaining_v);
+        if v_count == 0 {
+            continue;
+        }
+        let Some(pos_bv_idx) = find_json_u32_after(pos_obj, "\"bufferView\"") else {
+            continue;
+        };
+        let pos_acc_off = find_json_u32_after(pos_obj, "\"byteOffset\"").unwrap_or(0) as usize;
+        let Some(pos_bv) = views.get(pos_bv_idx as usize) else {
+            continue;
+        };
+        let pos_bv_off = find_json_u32_after(pos_bv, "\"byteOffset\"").unwrap_or(0) as usize;
+        let pos_stride = find_json_u32_after(pos_bv, "\"byteStride\"")
+            .unwrap_or(12)
+            .max(12) as usize;
+
+        let base_v = vertices.len() as u32;
+        let base_t = triangles.len();
+        let mut prim_ok = true;
+        for i in 0..v_count {
+            let Some(off) = pos_bv_off
+                .checked_add(pos_acc_off)
+                .and_then(|b| b.checked_add(i.checked_mul(pos_stride)?))
+            else {
+                prim_ok = false;
                 break;
+            };
+            let Some(v) = read_vec3_le(bin, off) else {
+                prim_ok = false;
+                break;
+            };
+            vertices.push(v);
+        }
+        if !prim_ok {
+            vertices.truncate(base_v as usize);
+            triangles.truncate(base_t);
+            continue;
+        }
+        let local_vlen = v_count as u32;
+
+        if let Some(ia) = idx_acc
+            && let Some(idx_obj) = accessors.get(ia)
+        {
+            let Some(comp) = find_json_u32_after(idx_obj, "\"componentType\"") else {
+                vertices.truncate(base_v as usize);
+                continue;
+            };
+            let remaining_i = (MAX_3D_TRIANGLES - triangles.len()) * 3;
+            let Some(raw_i_count) = find_json_u32_after(idx_obj, "\"count\"") else {
+                vertices.truncate(base_v as usize);
+                continue;
+            };
+            let i_count = (raw_i_count as usize).min(remaining_i);
+            let Some(idx_bv_idx) = find_json_u32_after(idx_obj, "\"bufferView\"") else {
+                vertices.truncate(base_v as usize);
+                continue;
+            };
+            let idx_acc_off = find_json_u32_after(idx_obj, "\"byteOffset\"").unwrap_or(0) as usize;
+            let Some(idx_bv) = views.get(idx_bv_idx as usize) else {
+                vertices.truncate(base_v as usize);
+                continue;
+            };
+            let idx_bv_off = find_json_u32_after(idx_bv, "\"byteOffset\"").unwrap_or(0) as usize;
+            let Some(base) = idx_bv_off.checked_add(idx_acc_off) else {
+                vertices.truncate(base_v as usize);
+                continue;
+            };
+            let mut raw_idx = Vec::with_capacity(i_count);
+            let mut idx_ok = true;
+            for k in 0..i_count {
+                let val = match comp {
+                    5123 => base.checked_add(k * 2).and_then(|o| {
+                        Some(u32::from(u16::from_le_bytes([
+                            *bin.get(o)?,
+                            *bin.get(o + 1)?,
+                        ])))
+                    }),
+                    5125 => base.checked_add(k * 4).and_then(|o| {
+                        Some(u32::from_le_bytes([
+                            *bin.get(o)?,
+                            *bin.get(o + 1)?,
+                            *bin.get(o + 2)?,
+                            *bin.get(o + 3)?,
+                        ]))
+                    }),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    raw_idx.push(v);
+                } else {
+                    idx_ok = false;
+                    break;
+                }
             }
-            triangles.push([i as u32, (i + 1) as u32, (i + 2) as u32]);
+            if !idx_ok {
+                vertices.truncate(base_v as usize);
+                triangles.truncate(base_t);
+                continue;
+            }
+            for tri in raw_idx.as_chunks::<3>().0 {
+                if tri[0] < local_vlen && tri[1] < local_vlen && tri[2] < local_vlen {
+                    triangles.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
+                }
+            }
+        } else {
+            for i in (0..v_count.saturating_sub(2)).step_by(3) {
+                if triangles.len() >= MAX_3D_TRIANGLES {
+                    break;
+                }
+                triangles.push([
+                    base_v + i as u32,
+                    base_v + (i + 1) as u32,
+                    base_v + (i + 2) as u32,
+                ]);
+            }
         }
     }
 
@@ -433,5 +518,45 @@ mod tests {
         assert_eq!(m3.triangles.len(), 2);
 
         assert!(parse_mesh_by_ext("bad.stl", b"not valid").is_none());
+    }
+
+    #[test]
+    fn parses_multi_primitive_glb_and_rejects_bad_offsets() {
+        let mut json = br#"{"meshes":[{"primitives":[{"attributes":{"POSITION":0}},{"attributes":{"POSITION":1}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3},{"bufferView":1,"componentType":5126,"count":3}],"bufferViews":[{"byteOffset":0,"byteLength":36},{"byteOffset":36,"byteLength":36}]}"#.to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut bin = Vec::with_capacity(72);
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+
+        let mesh = parse_glb(&glb).expect("multi-primitive glb");
+        assert_eq!(mesh.vertices.len(), 6);
+        assert_eq!(mesh.triangles.len(), 2);
+
+        // Truncated BIN rejects cleanly.
+        glb.truncate(glb.len() - 4);
+        assert!(parse_glb(&glb).is_none());
     }
 }

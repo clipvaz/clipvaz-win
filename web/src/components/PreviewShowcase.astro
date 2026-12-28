@@ -1,0 +1,228 @@
+---
+import { asset, PREVIEW_SLIDES } from '../data/showcase';
+
+const FIX_TOOLS = [
+  {
+    label: 'Blur sensitive phone & email',
+    image: '/captures/02-preview-screenshot.webp',
+    width: 1424,
+    height: 673,
+    alt: 'Clipvaz screenshot preview ready to blur Maya Lin phone number and email.',
+  },
+  {
+    label: 'Edit text in place',
+    image: '/captures/05-preview-text.webp',
+    width: 1274,
+    height: 603,
+    alt: 'Clipvaz inline text preview with Smart Grab Chips and unit conversion.',
+  },
+  {
+    label: 'Strip ?utm trackers',
+    image: '/captures/04-preview-link.webp',
+    width: 1274,
+    height: 822,
+    alt: 'Clipvaz link preview stripping utm_source and fbclid tracking tags.',
+  },
+  {
+    label: 'WA Small PDF',
+    image: '/captures/06-preview-pdf.webp',
+    width: 1278,
+    height: 1245,
+    alt: 'Clipvaz previewing Q4_Design_Proposal.pdf ready for local WA Small compression.',
+  },
+];
+---
+
+<!-- Section 2: How It Works (Coherent Autoplay Story: Copy -> Fix (4 cycling tools) -> Paste) -->
+<section id="how-it-works" class="section section-rule">
+  <div class="container">
+    <div class="how-intro">
+      <h2 class="display-h2" data-reveal>Keep your habit. Fix items inside one flow.</h2>
+      <p class="lead-copy how-lead" data-reveal>
+        Copy and paste as usual &mdash; fix anything right inside preview.
+      </p>
+    </div>
+
+    <div class="how-beats" id="how-steps" data-reveal>
+      <button type="button" class="how-beat is-active" data-how-step="0">
+        <span class="beat-bar" aria-hidden="true"><span class="beat-bar-fill"></span></span>
+        <h3>1. Copy as usual</h3>
+        <p>Copy your invoice, tracking link, or Q4 proposal PDF with Ctrl+C.</p>
+      </button>
+      <button type="button" class="how-beat" data-how-step="1">
+        <span class="beat-bar" aria-hidden="true"><span class="beat-bar-fill"></span></span>
+        <h3>2. Fix on the spot</h3>
+        <p>Blur private info, strip trackers, or shrink the PDF inside preview.</p>
+      </button>
+      <button type="button" class="how-beat" data-how-step="2">
+        <span class="beat-bar" aria-hidden="true"><span class="beat-bar-fill"></span></span>
+        <h3>3. Paste ready</h3>
+        <p>Drop the blurred invoice, clean link, and compact PDF straight into chat.</p>
+      </button>
+    </div>
+
+    <div class="how-stage app-shot" id="how-stage">
+      <!-- Scene 0: Copying invoice, tracking link & Q4 PDF -> Added to clipboard history -->
+      <div class="how-scene is-shown" data-how-img="0" aria-hidden="false">
+        <div class="story-copy-scene">
+          <div class="story-mock-app">
+            <div class="mock-chrome"><span></span><span></span><span></span><small>Browser · Handover items</small></div>
+            <div class="mock-doc">
+              <p class="mock-selected">Screenshot: Order #INV-2026-8841 (Phone: +62 812-3456-7890)</p>
+              <p class="mock-line">Note: Ship 2.4 kg, 175 cm box · $420.00 + 11% tax</p>
+              <p class="mock-line is-dim">https://github.com/clipvaz/clipvaz-win?utm_source=twitter&amp;fbclid=…</p>
+              <p class="mock-file-chip">Q4_Design_Proposal.pdf · 14.2 MB</p>
+            </div>
+            <span class="story-kbd-badge">Ctrl + C</span>
+          </div>
+
+          <div class="story-connector" aria-hidden="true">
+            <span class="story-pulse-line"></span>
+            <span class="story-arrow-pill">Added to clipboard history</span>
+          </div>
+
+          <div class="story-real-thumb">
+            <img src={asset('/captures/01-main-list.webp')} alt="Clipvaz clipboard history storing the copied invoice, link, note, and PDF." width="553" height="603" loading="lazy" decoding="async" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Scene 1: Cycling live across all 4 contextual fixes -->
+      <div class="how-scene" data-how-img="1" aria-hidden="true">
+        <div class="story-fix-scene">
+          <div class="story-fix-stage" id="story-fix-stage">
+            {FIX_TOOLS.map((tool, i) => (
+              <img
+                src={asset(tool.image)}
+                alt={tool.alt}
+                width={tool.width}
+                height={tool.height}
+                class={`story-fix-img ${i === 0 ? 'is-shown' : ''}`}
+                data-fix-img={i}
+                loading="lazy"
+                decoding="async"
+              />
+            ))}
+          </div>
+          <div class="story-callout-bar" id="story-fix-pills" role="group" aria-label="Contextual preview actions">
+            {FIX_TOOLS.map((tool, i) => (
+              <button
+                type="button"
+                class={`callout-pill ${i === 0 ? 'is-active' : ''}`}
+                data-fix-pill={i}
+              >
+                <span class="callout-pill-label">{tool.label}</span>
+                <span class="callout-pill-bar" aria-hidden="true"><span class="callout-pill-fill"></span></span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <!-- Scene 2: Exact fixed items from Steps 1 & 2 pasted cleanly into Team Chat -->
+      <div class="how-scene" data-how-img="2" aria-hidden="true">
+        <div class="story-paste-scene">
+          <div class="story-chat-window">
+            <div class="mock-chrome"><span></span><span></span><span></span><small>Team Chat · Client Handover</small></div>
+            <div class="chat-feed">
+              <div class="chat-bubble is-them">Send the invoice screenshot, repo link, and Q4 proposal PDF when ready!</div>
+              <div class="chat-bubble is-me">
+                <div class="pasted-card">
+                  <div class="pasted-card-row">
+                    <strong>Order #INV-2026-8841</strong>
+                    <span class="pasted-badge">Blurred &amp; WebP</span>
+                  </div>
+                  <div class="pasted-redacted">
+                    <span>Phone &amp; email:</span>
+                    <span class="blur-bar" aria-label="Blurred private phone and email"></span>
+                  </div>
+                  <div class="pasted-clean-row">
+                    <span class="pasted-clean-link">https://github.com/clipvaz/clipvaz-win</span>
+                    <span class="pasted-mini-tag">0 trackers</span>
+                  </div>
+                  <div class="pasted-clean-row">
+                    <span class="pasted-pdf-name">Q4_Design_Proposal.pdf</span>
+                    <span class="pasted-mini-tag">WA Small · 1.8 MB</span>
+                  </div>
+                </div>
+                <span class="pasted-confirm">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+                  All 3 fixed &amp; pasted via Enter · 0 extra apps · 0 leftover files
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 3: Vertical Scroll-Driven Showcase ("See what shows up when you press paste.") -->
+<section id="smart-preview" class="section section-rule">
+  <div class="container">
+    <div class="showcase-head">
+      <h2 class="display-h2" data-reveal>See what shows up when you press paste.</h2>
+      <p class="lead-copy showcase-sub" data-reveal>
+        Scroll to see only the tools that match what you copied.
+      </p>
+    </div>
+
+    <div class="scrolly-grid" id="scrolly-showcase">
+      <div class="scrolly-chapters" id="scrolly-chapters">
+        {PREVIEW_SLIDES.map((slide, idx) => (
+          <article
+            class={`scrolly-chapter ${idx === 0 ? 'is-active' : ''}`}
+            id={`tool-${slide.id}`}
+            data-scrolly-idx={idx}
+            data-scrolly-id={slide.id}
+            tabindex="0"
+          >
+            <div class="chapter-header">
+              <span class="chapter-dot" aria-hidden="true"></span>
+              <span class="chapter-kind">{slide.label}</span>
+            </div>
+            <h3>{slide.title}</h3>
+            <p class="chapter-desc">{slide.description}</p>
+            <p class="chapter-tools">{slide.actions.join('  ·  ')}</p>
+
+            <div class="chapter-mobile-shot app-shot">
+              <img src={asset(slide.image)} alt={slide.alt} width={slide.width} height={slide.height} loading="lazy" decoding="async" />
+            </div>
+          </article>
+        ))}
+      </div>
+
+      <div class="scrolly-stage-col" aria-live="polite">
+        <div class="scrolly-stage-sticky">
+          <div class="scrolly-stage-frame app-shot" id="scrolly-stage-frame">
+            {PREVIEW_SLIDES.map((slide, idx) => (
+              <figure
+                class={`stage-layer ${idx === 0 ? 'is-active' : ''}`}
+                data-stage-layer={idx}
+                aria-hidden={idx === 0 ? 'false' : 'true'}
+              >
+                <img
+                  src={asset(slide.image)}
+                  alt={slide.alt}
+                  width={slide.width}
+                  height={slide.height}
+                  loading={idx === 0 ? 'eager' : 'lazy'}
+                  decoding="async"
+                />
+              </figure>
+            ))}
+          </div>
+          <div class="scrolly-stage-caption">
+            <span id="scrolly-caption-text">{PREVIEW_SLIDES[0].caption}</span>
+            <div class="scrolly-progress-dots" aria-hidden="true">
+              {PREVIEW_SLIDES.map((_, idx) => (
+                <span class={`pdot ${idx === 0 ? 'is-active' : ''}`} data-pdot={idx}></span>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

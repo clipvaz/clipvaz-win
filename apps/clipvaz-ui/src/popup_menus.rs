@@ -41,18 +41,20 @@ use crate::popup::{
     MENU_TOGGLE_SHIFT_INSERT, MENU_TRANSLATE_DEFAULT, MENU_TRANSLATE_TO_BASE, MENU_TX_AR_COPY,
     MENU_TX_AR_SCALE_50, MENU_TX_AR_SCALE_200, MENU_TX_B64_DECODE, MENU_TX_B64_ENCODE,
     MENU_TX_CAMEL, MENU_TX_CFG_JSON, MENU_TX_CFG_TOML, MENU_TX_CFG_YAML, MENU_TX_CODE_BEAUTIFY,
-    MENU_TX_CODE_MINIFY, MENU_TX_CURL_FETCH, MENU_TX_CURL_PY_REQ, MENU_TX_CURL_STRIP_HDRS,
-    MENU_TX_CURL_URL, MENU_TX_EXTRACT_EMAILS, MENU_TX_EXTRACT_WA, MENU_TX_HASH_BLAKE3,
-    MENU_TX_HASH_MD5, MENU_TX_HASH_SHA256, MENU_TX_HEX_HSL, MENU_TX_HEX_OKLCH, MENU_TX_HEX_RGB,
-    MENU_TX_HTML_ENT_DEC, MENU_TX_HTML_ENT_ENC, MENU_TX_HTML_MD, MENU_TX_ISO_TO_UNIX,
-    MENU_TX_JOIN_LINES, MENU_TX_JSON_ESCAPE, MENU_TX_JSON_MINIFY, MENU_TX_JSON_PRETTY,
-    MENU_TX_JSON_TO_QUERY, MENU_TX_JSON_UNESCAPE, MENU_TX_JWT_DECODE, MENU_TX_KEBAB, MENU_TX_LOWER,
-    MENU_TX_MASK_PII, MENU_TX_NORMALIZE_CHAT, MENU_TX_PASCAL, MENU_TX_QUERY_TO_JSON,
-    MENU_TX_SLUGIFY, MENU_TX_SNAKE, MENU_TX_SORT_UNIQUE, MENU_TX_STRIP_ENV, MENU_TX_SVG_CSS,
-    MENU_TX_SVG_OPT, MENU_TX_SWAP_SLASH, MENU_TX_TBL_CSV, MENU_TX_TBL_CSV_SEMI, MENU_TX_TBL_JSON,
-    MENU_TX_TBL_MD, MENU_TX_TBL_SQL, MENU_TX_TITLE, MENU_TX_TRIM_LINES, MENU_TX_ULID_TO_ISO,
-    MENU_TX_UNWRAP_PDF, MENU_TX_UPPER, MENU_TX_URL_CLEAN, MENU_TX_URL_DECODE, MENU_TX_URL_ENCODE,
-    MENU_UNIT_CONV_BASE, MENU_UNIT_CONV_RAW, PasteAction, WindowCtx,
+    MENU_TX_CODE_MINIFY, MENU_TX_COLLAPSE_SPACES, MENU_TX_CURL_FETCH, MENU_TX_CURL_PY_REQ,
+    MENU_TX_CURL_STRIP_HDRS, MENU_TX_CURL_URL, MENU_TX_DEDUP_ORDER, MENU_TX_EXTRACT_EMAILS,
+    MENU_TX_EXTRACT_WA, MENU_TX_HASH_BLAKE3, MENU_TX_HASH_MD5, MENU_TX_HASH_SHA256,
+    MENU_TX_HASH_SHA512, MENU_TX_HEX_HSL, MENU_TX_HEX_OKLCH, MENU_TX_HEX_RGB, MENU_TX_HTML_ENT_DEC,
+    MENU_TX_HTML_ENT_ENC, MENU_TX_HTML_MD, MENU_TX_ISO_TO_UNIX, MENU_TX_JOIN_LINES,
+    MENU_TX_JSON_ESCAPE, MENU_TX_JSON_MINIFY, MENU_TX_JSON_PRETTY, MENU_TX_JSON_TO_QUERY,
+    MENU_TX_JSON_UNESCAPE, MENU_TX_JWT_DECODE, MENU_TX_KEBAB, MENU_TX_LINE_NUMBERS, MENU_TX_LOWER,
+    MENU_TX_MASK_PII, MENU_TX_NORMALIZE_CHAT, MENU_TX_ONE_SENTENCE_LINE, MENU_TX_PASCAL,
+    MENU_TX_QUERY_TO_JSON, MENU_TX_REMOVE_BLANKS, MENU_TX_REVERSE_TEXT, MENU_TX_SENTENCE,
+    MENU_TX_SLUGIFY, MENU_TX_SNAKE, MENU_TX_SORT_ASC, MENU_TX_SORT_UNIQUE, MENU_TX_STRIP_ENV,
+    MENU_TX_SVG_CSS, MENU_TX_SVG_OPT, MENU_TX_SWAP_SLASH, MENU_TX_TBL_CSV, MENU_TX_TBL_CSV_SEMI,
+    MENU_TX_TBL_JSON, MENU_TX_TBL_MD, MENU_TX_TBL_SQL, MENU_TX_TITLE, MENU_TX_TRIM_LINES,
+    MENU_TX_ULID_TO_ISO, MENU_TX_UNWRAP_PDF, MENU_TX_UPPER, MENU_TX_URL_CLEAN, MENU_TX_URL_DECODE,
+    MENU_TX_URL_ENCODE, MENU_UNIT_CONV_BASE, MENU_UNIT_CONV_RAW, PasteAction, WindowCtx,
 };
 use crate::popup_chrome::show_non_focus_toast;
 use crate::popup_layout::is_image_file_clip;
@@ -225,6 +227,7 @@ fn render_resolved_entry(
                 MenuActionId::Uppercase => MENU_TX_UPPER,
                 MenuActionId::Lowercase => MENU_TX_LOWER,
                 MenuActionId::TitleCase => MENU_TX_TITLE,
+                MenuActionId::SentenceCase => MENU_TX_SENTENCE,
                 MenuActionId::UrlEncode => MENU_TX_URL_ENCODE,
                 MenuActionId::UrlDecode => MENU_TX_URL_DECODE,
                 MenuActionId::HtmlEntityEncode => MENU_TX_HTML_ENT_ENC,
@@ -232,9 +235,17 @@ fn render_resolved_entry(
                 MenuActionId::JsonStringEscape => MENU_TX_JSON_ESCAPE,
                 MenuActionId::JsonStringUnescape => MENU_TX_JSON_UNESCAPE,
                 MenuActionId::HashSha256 => MENU_TX_HASH_SHA256,
+                MenuActionId::HashSha512 => MENU_TX_HASH_SHA512,
                 MenuActionId::HashMd5 => MENU_TX_HASH_MD5,
                 MenuActionId::HashBlake3 => MENU_TX_HASH_BLAKE3,
                 MenuActionId::TrimLines => MENU_TX_TRIM_LINES,
+                MenuActionId::CollapseSpaces => MENU_TX_COLLAPSE_SPACES,
+                MenuActionId::RemoveBlankLines => MENU_TX_REMOVE_BLANKS,
+                MenuActionId::OneSentencePerLine => MENU_TX_ONE_SENTENCE_LINE,
+                MenuActionId::AddLineNumbers => MENU_TX_LINE_NUMBERS,
+                MenuActionId::SortLinesAsc => MENU_TX_SORT_ASC,
+                MenuActionId::RemoveDuplicateLinesKeepOrder => MENU_TX_DEDUP_ORDER,
+                MenuActionId::ReverseText => MENU_TX_REVERSE_TEXT,
                 MenuActionId::SortUniqueLines => MENU_TX_SORT_UNIQUE,
                 MenuActionId::JoinLines => MENU_TX_JOIN_LINES,
                 MenuActionId::UnwrapPdfParagraphs => MENU_TX_UNWRAP_PDF,
@@ -898,6 +909,10 @@ pub(crate) fn show_item_menu_reentrant_safe(
             id: item_id,
             op: TransformOp::HashSha256,
         }),
+        MENU_TX_HASH_SHA512 => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::HashSha512,
+        }),
         MENU_TX_HASH_BLAKE3 => Some(PasteAction::Transform {
             id: item_id,
             op: TransformOp::HashBlake3,
@@ -1122,6 +1137,34 @@ pub(crate) fn show_item_menu_reentrant_safe(
             id: item_id,
             op: TransformOp::TrimLines,
         }),
+        MENU_TX_COLLAPSE_SPACES => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::CollapseSpaces,
+        }),
+        MENU_TX_REMOVE_BLANKS => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::RemoveBlankLines,
+        }),
+        MENU_TX_ONE_SENTENCE_LINE => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::OneSentencePerLine,
+        }),
+        MENU_TX_LINE_NUMBERS => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::AddLineNumbers,
+        }),
+        MENU_TX_SORT_ASC => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::SortLinesAsc,
+        }),
+        MENU_TX_DEDUP_ORDER => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::RemoveDuplicateLinesKeepOrder,
+        }),
+        MENU_TX_REVERSE_TEXT => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::ReverseText,
+        }),
         MENU_TX_SORT_UNIQUE => Some(PasteAction::Transform {
             id: item_id,
             op: TransformOp::SortUniqueLines,
@@ -1180,6 +1223,10 @@ pub(crate) fn show_item_menu_reentrant_safe(
         MENU_TX_TITLE => Some(PasteAction::Transform {
             id: item_id,
             op: TransformOp::TitleCase,
+        }),
+        MENU_TX_SENTENCE => Some(PasteAction::Transform {
+            id: item_id,
+            op: TransformOp::SentenceCase,
         }),
         MENU_TOGGLE_QUEUE => {
             ctx.toggle_queue_selected();
@@ -1972,12 +2019,12 @@ pub(crate) fn execute_paste_action_reentrant_safe(cell: &RefCell<WindowCtx>, act
                         );
                         let report = match matched {
                             Some(algo) => format!(
-                                "Hash Match ({algo})\nSHA-256: {}\nMD5:     {}\nBLAKE3:  {}",
-                                mh.sha256, mh.md5, mh.blake3
+                                "Hash Match ({algo})\nSHA-256: {}\nSHA-512: {}\nMD5:     {}\nBLAKE3:  {}",
+                                mh.sha256, mh.sha512, mh.md5, mh.blake3
                             ),
                             None => format!(
-                                "SHA-256: {}\nMD5:     {}\nBLAKE3:  {}",
-                                mh.sha256, mh.md5, mh.blake3
+                                "SHA-256: {}\nSHA-512: {}\nMD5:     {}\nBLAKE3:  {}",
+                                mh.sha256, mh.sha512, mh.md5, mh.blake3
                             ),
                         };
                         BgOpOutcome::HashMatch {

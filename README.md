@@ -3,7 +3,8 @@
 **A fast, private clipboard manager for Windows 11 — simple to use every day, with smart previews, quick tools, conversions, and offline translation built right in.**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square)](#download--install)
-[![Version](https://img.shields.io/badge/version-0.1.1-10B981?style=flat-square)](#status--roadmap)
+[![Website](https://img.shields.io/badge/website-clipvaz.github.io-10B981?style=flat-square)](https://clipvaz.github.io/clipvaz-win/)
+[![Version](https://img.shields.io/badge/version-0.1.2-10B981?style=flat-square)](#status--roadmap)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-success?style=flat-square)](#privacy--security)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](#for-developers)
 [![License](https://img.shields.io/badge/license-AGPL%20v3-blue?style=flat-square)](LICENSE)
@@ -81,13 +82,13 @@ Handle quick screenshot fixes right inside Clipvaz:
 
 **Requirements:** Windows 11 x64 *(optional: `ffmpeg.exe` on `PATH` for extra video/audio presets)*.
 
-1. Go to [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases) and download:
-   - **`clipvaz-0.1.1-windows-x64.msi`** *(recommended — per-user installer, no admin needed)*, or
-   - **`clipvaz-0.1.1-windows-x64-portable.zip`** *(extract and run)*
+1. Go to [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases) (or the [Clipvaz Landing Page](https://clipvaz.github.io/clipvaz-win/)) and download:
+   - **`clipvaz-0.1.2-windows-x64.msi`** *(recommended — per-user installer, no admin needed)*, or
+   - **`clipvaz-0.1.2-windows-x64-portable.zip`** *(extract and run)*
    - Plus **`SHA256SUMS.txt`** to verify your download.
 2. Optional checksum verification in PowerShell:
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.1-windows-x64.msi
+   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.2-windows-x64.msi
    ```
 3. Run the installer (or extract the ZIP and open `clipvaz-daemon.exe`, then `clipvaz-ui.exe`).
 4. Turn clipboard capture **On** inside Clipvaz or **Settings** when you are ready.
@@ -128,13 +129,13 @@ Handle quick screenshot fixes right inside Clipvaz:
   - Freed SQLite pages are overwritten (`secure_delete = ON`), though SSD wear-leveling and external backups cannot guarantee physical erasure.
   - Media files are encrypted at rest (`AES-256-GCM` + Windows `DPAPI`); text metadata relies on your Windows user-account permissions.
   - Local Wi-Fi QR transfer uses temporary plain `http://` with a random 128-bit token (`180 s` TTL) — avoid untrusted public Wi-Fi.
-  - Current `v0.1.1` binaries are **unsigned**.
+  - Current `v0.1.2` binaries are **unsigned**.
 
 ---
 
 ## Status & Roadmap
 
-- **Current release:** `v0.1.1` — live on [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.1) with unsigned **WiX v5 MSI**, **Portable ZIP**, and `SHA256SUMS.txt`.
+- **Current release:** `v0.1.2` — live on [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.2) with unsigned **WiX v5 MSI**, **Portable ZIP**, and `SHA256SUMS.txt`.
 - **Done:** Core clipboard engine, Fluent 2 Win32 UI, reliability & multi-DPI, sessions & form-fill queue, smart previews & inline media player, mini image editing, 19-category unit engine, file converters, offline translation framework, workspaces & clean mode, local privacy/templates/legal docs, and automated CI + Release workflows.
 - **Next for General Availability:** Authenticode code signing, clean-VM install/upgrade/uninstall checks, and interactive Narrator/usability testing.
 

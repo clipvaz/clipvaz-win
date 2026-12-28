@@ -10,10 +10,10 @@ pub const MAX_IMAGE_PIXELS: u64 = 33_554_432;
 pub const MAX_DIB_BYTES: usize = 32 * 1024 * 1024;
 /// Minimum thumbnail bound requested over IPC.
 pub const MIN_THUMB_DIM: u32 = 16;
-/// Maximum thumbnail width returned over IPC (`600 * 400 * 4 = 960 KB < 1 MiB` postcard frame cap).
-pub const MAX_THUMB_WIDTH: u32 = 600;
-/// Maximum thumbnail height returned over IPC.
-pub const MAX_THUMB_HEIGHT: u32 = 400;
+/// Maximum thumbnail width returned over IPC (`1440 * 1280 * 4 = 7.03 MiB < 8 MiB` postcard frame cap).
+pub const MAX_THUMB_WIDTH: u32 = 1_440;
+/// Maximum thumbnail height returned over IPC (preserves crisp portrait A4 PDFs and HiDPI previews).
+pub const MAX_THUMB_HEIGHT: u32 = 1_280;
 
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -787,5 +787,17 @@ mod tests {
         let (vw, vh, vbuf) = stitch_bgra_images(&[a, b], true).expect("v-stitch");
         assert_eq!((vw, vh), (3, 4));
         assert_eq!(vbuf.len(), 3 * 4 * 4);
+    }
+
+    #[test]
+    fn hidpi_portrait_thumbnail_preserves_crisp_a4_height() {
+        assert_eq!(
+            fit_dimensions(905, 1_280, MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT),
+            (905, 1_280)
+        );
+        assert_eq!(
+            fit_dimensions(1_654, 2_339, MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT),
+            (905, 1_280)
+        );
     }
 }

@@ -210,6 +210,15 @@ pub(crate) const MENU_TX_CFG_YAML: usize = 135;
 pub(crate) const MENU_TX_CFG_TOML: usize = 136;
 pub(crate) const MENU_TX_HASH_MD5: usize = 137;
 pub(crate) const MENU_FILE_VERIFY_HASH: usize = 138;
+pub(crate) const MENU_TX_SENTENCE: usize = 140;
+pub(crate) const MENU_TX_HASH_SHA512: usize = 141;
+pub(crate) const MENU_TX_COLLAPSE_SPACES: usize = 142;
+pub(crate) const MENU_TX_REMOVE_BLANKS: usize = 143;
+pub(crate) const MENU_TX_ONE_SENTENCE_LINE: usize = 144;
+pub(crate) const MENU_TX_LINE_NUMBERS: usize = 145;
+pub(crate) const MENU_TX_SORT_ASC: usize = 146;
+pub(crate) const MENU_TX_DEDUP_ORDER: usize = 147;
+pub(crate) const MENU_TX_REVERSE_TEXT: usize = 148;
 pub(crate) const MENU_TRANSLATE_DEFAULT: usize = 102;
 pub(crate) const MENU_TRANSLATE_TO_BASE: usize = 110;
 pub(crate) const MENU_SHOW_QR: usize = 210;
@@ -895,13 +904,18 @@ impl WindowCtx {
             return self.dip(200);
         }
         if self.preview_font.is_some() {
-            return self.dip(240) + chip_top_reserve;
+            return self.dip(188) + chip_top_reserve;
         }
         if self.preview_3d.is_some() {
             return self.dip(340) + chip_top_reserve;
         }
-        if self.preview_media.is_some() {
-            return self.dip(240) + chip_top_reserve;
+        if let Some(ref media) = self.preview_media {
+            let media_dip = if media.kind == crate::media_preview::PreviewMediaKind::Audio {
+                142
+            } else {
+                256
+            };
+            return self.dip(media_dip) + chip_top_reserve;
         }
         let img_dims = self
             .preview_anim
@@ -936,7 +950,29 @@ impl WindowCtx {
             return match doc.kind {
                 clipvaz_core::rich_preview::RichPreviewKind::Color => self.dip(536) + dock_h,
                 clipvaz_core::rich_preview::RichPreviewKind::Url => {
-                    self.dip(368) + chip_top_reserve + dock_h
+                    let raw_url = self.preview_text.trim();
+                    let safety = clipvaz_core::link_safety::assess_link_safety(
+                        raw_url,
+                        Some(&self.threat_feeds),
+                    );
+                    let (og_dims, is_loading, has_desc) = match self.link_preview_cache.get(raw_url)
+                    {
+                        Some(LinkPreviewState::Loaded(f)) => (
+                            f.image_bgra.as_ref().map(|(w, h, _)| (*w, *h)),
+                            false,
+                            !f.meta.description.trim().is_empty(),
+                        ),
+                        Some(LinkPreviewState::Loading) => (None, true, true),
+                        _ => (None, false, true),
+                    };
+                    let url_dip = crate::preview_popover::compute_link_preview_content_height_dip(
+                        width_dip,
+                        safety.primary_reason.is_some(),
+                        og_dims,
+                        is_loading,
+                        has_desc,
+                    );
+                    self.dip(url_dip) + chip_top_reserve + dock_h
                 }
                 _ => {
                     let rich_h_dip =
@@ -955,6 +991,40 @@ impl WindowCtx {
             + chip_top_reserve
             + find_bar_h
             + dock_h
+    }
+
+    /// Re-fits the visible preview window height to its current content (e.g. after async OG fetch).
+    pub(crate) fn refit_preview_window_height(&mut self) {
+        if self.preview_hwnd.is_null() || unsafe { IsWindowVisible(self.preview_hwnd) } == 0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe { GetWindowRect(self.preview_hwnd, &mut rc) };
+        let pw = (rc.right - rc.left).max(self.dip(200));
+        let desired_ph = self.recompute_preview_autofit_height(pw);
+        let (row_top, row_bot) = self.preview_anchor_row_y;
+        let (y, ph) = crate::popup_layout::resolve_preview_vertical(
+            row_top,
+            row_bot,
+            self.preview_work_rc,
+            self.dip(12),
+            desired_ph,
+            self.dip(96),
+        );
+        if (rc.bottom - rc.top) != ph || rc.top != y {
+            unsafe {
+                SetWindowPos(
+                    self.preview_hwnd,
+                    null_mut(),
+                    rc.left,
+                    y,
+                    pw,
+                    ph,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            self.layout_preview_children(pw, ph);
+        }
     }
 
     /// Repositions the preview edit and inline Find & Replace child controls cleanly inside `preview_hwnd`.
@@ -2124,7 +2194,7 @@ impl WindowCtx {
                         self.fonts.body,
                     );
                     let by = body_top + self.dip(79);
-                    let body_box_bot = (body_bot - self.dip(40)).max(by + self.dip(56));
+                    let body_box_bot = (body_bot - self.dip(24)).max(by + self.dip(56));
                     let brc = RECT {
                         left: m + self.dip(8),
                         top: by + self.dip(6),
@@ -4442,6 +4512,7 @@ impl WindowCtx {
             self.preview_sel_chars = 0;
             if self.preview_3d.as_ref().map(|m| m.clip_id) != Some(item_id) {
                 unsafe { KillTimer(self.hwnd, MODEL3D_ANIM_TIMER_ID) };
+                self.preview_img_rect.set(RECT::default());
                 let path = file_preview
                     .as_ref()
                     .and_then(|f| f.snippet.as_deref())
@@ -4470,7 +4541,7 @@ impl WindowCtx {
                 let fetched = self
                     .client
                     .as_mut()
-                    .and_then(|c| c.get_clip_thumbnail(item_id, 580, 380).ok());
+                    .and_then(|c| c.get_clip_thumbnail(item_id, 960, 720).ok());
                 self.preview_thumb = fetched.map(|t| (item_id, t));
                 self.preview_img_palette = self.preview_thumb.as_ref().map(|(id, t)| {
                     (
@@ -4627,10 +4698,13 @@ impl WindowCtx {
             if self.preview_anim.is_none()
                 && self.preview_thumb.as_ref().map(|(id, _)| *id) != Some(item_id)
             {
+                let eff_dpi = self.effective_dpi().max(96) as u32;
+                let req_w = ((IMAGE_PREVIEW_MAX_W_DIP as u32) * eff_dpi / 96).clamp(960, 1_440);
+                let req_h = ((IMAGE_PREVIEW_MAX_H_DIP as u32) * eff_dpi / 96).clamp(960, 1_280);
                 let fetched = self
                     .client
                     .as_mut()
-                    .and_then(|c| c.get_clip_thumbnail(item_id, 600, 400).ok());
+                    .and_then(|c| c.get_clip_thumbnail(item_id, req_w, req_h).ok());
                 self.preview_thumb = fetched.map(|t| (item_id, t));
                 self.preview_img_palette = self.preview_thumb.as_ref().map(|(id, t)| {
                     (
@@ -7300,6 +7374,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     if updated {
                         ctx.invalidate();
+                        ctx.refit_preview_window_height();
                         if !ctx.preview_hwnd.is_null() {
                             unsafe { InvalidateRect(ctx.preview_hwnd, null_mut(), 0) };
                         }
@@ -7458,12 +7533,16 @@ unsafe extern "system" fn popup_wnd_proc(
                 let accent = ctx.palette.accent;
                 let phwnd = ctx.preview_hwnd;
                 if let Some(ref mut p3d) = ctx.preview_3d {
-                    p3d.step_and_render(dark, accent);
-                    unsafe {
-                        if !phwnd.is_null() {
-                            InvalidateRect(phwnd, null_mut(), 0);
-                            UpdateWindow(phwnd);
+                    if p3d.auto_rotate {
+                        p3d.step_and_render(dark, accent);
+                        unsafe {
+                            if !phwnd.is_null() {
+                                InvalidateRect(phwnd, null_mut(), 0);
+                                UpdateWindow(phwnd);
+                            }
                         }
+                    } else {
+                        unsafe { KillTimer(hwnd, MODEL3D_ANIM_TIMER_ID) };
                     }
                 } else {
                     unsafe { KillTimer(hwnd, MODEL3D_ANIM_TIMER_ID) };
@@ -9796,6 +9875,15 @@ mod timer_tests {
             ("MENU_TX_CFG_TOML", MENU_TX_CFG_TOML),
             ("MENU_TX_HASH_MD5", MENU_TX_HASH_MD5),
             ("MENU_FILE_VERIFY_HASH", MENU_FILE_VERIFY_HASH),
+            ("MENU_TX_SENTENCE", MENU_TX_SENTENCE),
+            ("MENU_TX_HASH_SHA512", MENU_TX_HASH_SHA512),
+            ("MENU_TX_COLLAPSE_SPACES", MENU_TX_COLLAPSE_SPACES),
+            ("MENU_TX_REMOVE_BLANKS", MENU_TX_REMOVE_BLANKS),
+            ("MENU_TX_ONE_SENTENCE_LINE", MENU_TX_ONE_SENTENCE_LINE),
+            ("MENU_TX_LINE_NUMBERS", MENU_TX_LINE_NUMBERS),
+            ("MENU_TX_SORT_ASC", MENU_TX_SORT_ASC),
+            ("MENU_TX_DEDUP_ORDER", MENU_TX_DEDUP_ORDER),
+            ("MENU_TX_REVERSE_TEXT", MENU_TX_REVERSE_TEXT),
             ("MENU_SHOW_QR", MENU_SHOW_QR),
             ("MENU_TEAR_OFF_STICKER", MENU_TEAR_OFF_STICKER),
             ("MENU_AI_REWRITE", MENU_AI_REWRITE),

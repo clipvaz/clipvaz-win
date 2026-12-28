@@ -787,6 +787,48 @@ fn run_job_blocking(
                 false,
             ))
         }
+        WireConvertKind::ImageStripAiLabels | WireConvertKind::ImageStripAllMetadata => {
+            let meta_len = fs::metadata(first).map_err(|_| "File not found")?.len();
+            if meta_len > clipvaz_core::image_meta::MAX_IMAGE_META_BYTES {
+                return Err("Image exceeds 64 MB metadata strip limit".to_owned());
+            }
+            let raw = fs::read(first).map_err(|_| "Failed reading image file")?;
+            if cancel.is_cancelled() {
+                return Err(ConvertError::Cancelled.message());
+            }
+            let (mode, suffix) = match params.kind {
+                WireConvertKind::ImageStripAiLabels => (
+                    clipvaz_core::image_meta::ImageMetaStripMode::AiLabelsOnly,
+                    "no-ai-meta",
+                ),
+                WireConvertKind::ImageStripAllMetadata => (
+                    clipvaz_core::image_meta::ImageMetaStripMode::AllMetadata,
+                    "clean-meta",
+                ),
+                _ => unreachable!(),
+            };
+            let stripped = clipvaz_core::image_meta::strip_image_metadata(&raw, mode)
+                .map_err(str::to_owned)?;
+            if cancel.is_cancelled() {
+                return Err(ConvertError::Cancelled.message());
+            }
+            let base = tmp_dir.join(first.file_name().unwrap_or_else(|| OsStr::new("image")));
+            let out_p = safe_sibling_output_path(&base, suffix, stripped.format.ext());
+            write_atomic_bytes(&out_p, &stripped.bytes)?;
+            if cancel.is_cancelled() {
+                let _ = fs::remove_file(&out_p);
+                return Err(ConvertError::Cancelled.message());
+            }
+            let mut status = done_files(
+                params.job_id,
+                vec![out_p],
+                meta_len,
+                stripped.bytes.len() as u64,
+                false,
+            );
+            status.stage = "Done (metadata only; pixel watermarks untouched)".to_owned();
+            Ok(status)
+        }
         WireConvertKind::VideoRemuxMp4
         | WireConvertKind::VideoMuteAudio
         | WireConvertKind::VideoTo720p

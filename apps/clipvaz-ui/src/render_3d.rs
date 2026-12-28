@@ -15,6 +15,12 @@ pub(crate) struct Preview3D {
     pub(crate) mesh: Mesh3D,
     pub(crate) yaw: f32,
     pub(crate) pitch: f32,
+    pub(crate) zoom: f32,
+    pub(crate) auto_rotate: bool,
+    pub(crate) dragging: bool,
+    pub(crate) drag_origin: (i32, i32),
+    pub(crate) drag_last: (i32, i32),
+    pub(crate) drag_moved: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) bgra_premul: Vec<u8>,
@@ -56,6 +62,12 @@ impl Preview3D {
             mesh,
             yaw: 0.55,
             pitch: 0.32,
+            zoom: 1.0,
+            auto_rotate: true,
+            dragging: false,
+            drag_origin: (0, 0),
+            drag_last: (0, 0),
+            drag_moved: false,
             width: w,
             height: h,
             bgra_premul: vec![0u8; px_count * 4],
@@ -63,8 +75,33 @@ impl Preview3D {
         }
     }
 
-    /// Advances turntable rotation and renders a new flat-shaded studio frame.
+    /// Manually orbits camera yaw/pitch, clamps pitch against gimbal flip, and pauses auto-turntable.
+    pub(crate) fn orbit_by(&mut self, dyaw: f32, dpitch: f32) {
+        self.yaw = (self.yaw + dyaw) % std::f32::consts::TAU;
+        self.pitch = (self.pitch + dpitch).clamp(-1.45, 1.45);
+        self.auto_rotate = false;
+    }
+
+    /// Adjusts camera zoom clamped within `[0.5, 3.0]`.
+    pub(crate) fn zoom_by(&mut self, delta: f32) {
+        self.zoom = (self.zoom + delta).clamp(0.5, 3.0);
+    }
+
+    /// Compact format and complexity label (e.g. `"OBJ · 8v · 12t"`).
+    pub(crate) fn caption(&self) -> String {
+        format!(
+            "{} · {}v · {}t",
+            self.mesh.format.label(),
+            self.mesh.vertices.len(),
+            self.mesh.triangles.len()
+        )
+    }
+
+    /// Advances turntable rotation when `auto_rotate` is enabled and renders a flat-shaded frame.
     pub(crate) fn step_and_render(&mut self, dark: bool, accent_rgb: u32) {
+        if !self.auto_rotate {
+            return;
+        }
         self.yaw = (self.yaw + 0.045) % std::f32::consts::TAU;
         self.render_frame(dark, accent_rgb);
     }
@@ -98,7 +135,7 @@ impl Preview3D {
 
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
-        let scale = (w.min(h) as f32) * 0.92;
+        let scale = (w.min(h) as f32) * 0.92 * self.zoom.clamp(0.5, 3.0);
         let cx = w as f32 * 0.5;
         let cy_scr = h as f32 * 0.5;
         let cam_z = 2.65f32;
@@ -266,5 +303,16 @@ mod tests {
         );
         p3d.step_and_render(false, 0x2563eb);
         assert!(p3d.yaw > 0.55);
+        assert_eq!(p3d.caption(), "OBJ · 8v · 8t");
+        p3d.orbit_by(0.4, 5.0);
+        assert!((p3d.pitch - 1.45).abs() < 1e-4);
+        assert!(!p3d.auto_rotate);
+        let paused_yaw = p3d.yaw;
+        p3d.step_and_render(false, 0x2563eb);
+        assert!((p3d.yaw - paused_yaw).abs() < 1e-6);
+        p3d.zoom_by(10.0);
+        assert!((p3d.zoom - 3.0).abs() < 1e-4);
+        p3d.zoom_by(-10.0);
+        assert!((p3d.zoom - 0.5).abs() < 1e-4);
     }
 }

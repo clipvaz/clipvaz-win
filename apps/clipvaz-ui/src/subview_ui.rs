@@ -820,7 +820,7 @@ pub(crate) fn paint_subview(
 
             // Sleek Fluent rounded container behind opaque `FieldHost` -> `subview_body_hwnd`
             let by = body_top + ctx.dip(79);
-            let body_box_bot = (body_bot - ctx.dip(40)).max(by + ctx.dip(56));
+            let body_box_bot = (body_bot - ctx.dip(24)).max(by + ctx.dip(56));
             let body_box = RECT {
                 left: m,
                 top: by,
@@ -844,18 +844,6 @@ pub(crate) fn paint_subview(
             // Live `@mention` autocomplete dropdown is hosted in `ctx.mention_popup`
             // (non-activating floating `WS_POPUP`) so it always stays visible above `subview_body_host`.
             let mention_y = body_box_bot + ctx.dip(5);
-            let guide_y = mention_y + ctx.dip(17);
-            canvas.text(
-                ctx.fonts.micro,
-                p.subtle,
-                RECT {
-                    left: m,
-                    top: guide_y,
-                    right: width - m,
-                    bottom: guide_y + ctx.dip(16),
-                },
-                "{{label}} text · {{label=val}} default · {{label|A|B}} pick 1 · {{label+A+B}} multi",
-            );
             // Live detected `{{mention}}` rich chips strip below the body editor
             if let Some(ref err) = tf.error {
                 canvas.text(

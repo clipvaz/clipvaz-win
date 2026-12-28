@@ -122,6 +122,7 @@ pub enum MenuActionId {
     Uppercase,
     Lowercase,
     TitleCase,
+    SentenceCase,
     UrlEncode,
     UrlDecode,
     HtmlEntityEncode,
@@ -129,9 +130,17 @@ pub enum MenuActionId {
     JsonStringEscape,
     JsonStringUnescape,
     HashSha256,
+    HashSha512,
     HashMd5,
     HashBlake3,
     TrimLines,
+    CollapseSpaces,
+    RemoveBlankLines,
+    OneSentencePerLine,
+    AddLineNumbers,
+    SortLinesAsc,
+    RemoveDuplicateLinesKeepOrder,
+    ReverseText,
     SortUniqueLines,
     JoinLines,
     UnwrapPdfParagraphs,
@@ -748,6 +757,7 @@ pub fn resolve_context_menu(
                                 MenuEntry::action(MenuActionId::PascalCase, "PascalCase"),
                                 MenuEntry::action(MenuActionId::Slugify, "slugify-safe-filename"),
                                 MenuEntry::action(MenuActionId::TitleCase, "Title Case"),
+                                MenuEntry::action(MenuActionId::SentenceCase, "Sentence case"),
                                 MenuEntry::action(MenuActionId::Uppercase, "UPPERCASE"),
                                 MenuEntry::action(MenuActionId::Lowercase, "lowercase"),
                             ],
@@ -777,29 +787,46 @@ pub fn resolve_context_menu(
                                 MenuEntry::action(MenuActionId::EncodeBase64, "Base64 Encode"),
                                 MenuEntry::action(MenuActionId::DecodeBase64, "Base64 Decode"),
                                 MenuEntry::action(MenuActionId::HashSha256, "Hash SHA-256"),
+                                MenuEntry::action(MenuActionId::HashSha512, "Hash SHA-512"),
                                 MenuEntry::action(MenuActionId::HashMd5, "Hash MD5"),
                                 MenuEntry::action(MenuActionId::HashBlake3, "Hash BLAKE3"),
                             ],
                         ),
                     ];
+                    let mut cleanup_entries = vec![
+                        MenuEntry::action(MenuActionId::CollapseSpaces, "Remove Extra Spaces"),
+                        MenuEntry::action(
+                            MenuActionId::OneSentencePerLine,
+                            "One Sentence Per Line",
+                        ),
+                        MenuEntry::action(MenuActionId::ReverseText, "Reverse Text"),
+                    ];
                     if is_multiline {
-                        text_tools.push(MenuEntry::submenu(
-                            "Line Cleanup",
-                            Some("\u{E8FD}"),
-                            vec![
-                                MenuEntry::action(MenuActionId::TrimLines, "Trim Lines"),
-                                MenuEntry::action(
-                                    MenuActionId::SortUniqueLines,
-                                    "Sort & Unique Lines",
-                                ),
-                                MenuEntry::action(MenuActionId::JoinLines, "Join Lines"),
-                                MenuEntry::action(
-                                    MenuActionId::UnwrapPdfParagraphs,
-                                    "Fix Broken Line Breaks",
-                                ),
-                            ],
-                        ));
+                        cleanup_entries.extend([
+                            MenuEntry::action(MenuActionId::TrimLines, "Trim Lines"),
+                            MenuEntry::action(MenuActionId::RemoveBlankLines, "Remove Blank Lines"),
+                            MenuEntry::action(MenuActionId::AddLineNumbers, "Add Line Numbers"),
+                            MenuEntry::action(
+                                MenuActionId::SortLinesAsc,
+                                "Sort Lines Alphabetically",
+                            ),
+                            MenuEntry::action(
+                                MenuActionId::RemoveDuplicateLinesKeepOrder,
+                                "Remove Duplicate Lines",
+                            ),
+                            MenuEntry::action(MenuActionId::SortUniqueLines, "Sort & Unique Lines"),
+                            MenuEntry::action(MenuActionId::JoinLines, "Join Lines"),
+                            MenuEntry::action(
+                                MenuActionId::UnwrapPdfParagraphs,
+                                "Fix Broken Line Breaks",
+                            ),
+                        ]);
                     }
+                    text_tools.push(MenuEntry::submenu(
+                        "Line Cleanup",
+                        Some("\u{E8FD}"),
+                        cleanup_entries,
+                    ));
                     if crate::role_tools::extract_emails(trimmed).is_ok() {
                         text_tools.push(
                             MenuEntry::action(MenuActionId::ExtractEmails, "Extract Emails")

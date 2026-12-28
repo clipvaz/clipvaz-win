@@ -554,6 +554,21 @@ pub fn resolve_value_cards(
                 display: dc.plus_30d.clone(),
                 copy_value: dc.plus_30d,
             });
+            let total_yr = if dc.meta.is_leap_year { 366 } else { 365 };
+            let meta_val = format!(
+                "DOY {}/{total_yr} · {}-W{:02} · Q{}",
+                dc.meta.day_of_year, dc.meta.iso_week_year, dc.meta.iso_week, dc.meta.quarter
+            );
+            out.push(ValueCardCell {
+                key: "dt_meta".to_owned(),
+                label: if dc.meta.is_leap_year {
+                    "Leap year · ISO".to_owned()
+                } else {
+                    "Common year · ISO".to_owned()
+                },
+                display: meta_val.clone(),
+                copy_value: meta_val,
+            });
         }
         if dt::looks_like_markdown_rich(trimmed) {
             out.push(ValueCardCell {

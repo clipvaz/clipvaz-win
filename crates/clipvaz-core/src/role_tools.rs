@@ -370,8 +370,187 @@ pub fn nearest_tailwind_color(rgb: u32) -> &'static str {
 
 use crate::color::{hsl_to_rgb_bytes, parse_hex_rgb, rgb_to_hsl_tuple};
 
+fn is_editor_svg_attr(attr_name: &str) -> bool {
+    let lower = attr_name.to_ascii_lowercase();
+    lower == "xmlns:inkscape"
+        || lower == "xmlns:sodipodi"
+        || lower.starts_with("inkscape:")
+        || lower.starts_with("sodipodi:")
+        || lower == "data-name"
+}
+
+fn trim_decimal_zeros_in_value(val: &str) -> String {
+    let bytes = val.as_bytes();
+    let mut out = String::with_capacity(val.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch.is_ascii_digit() || ch == b'.' {
+            let start = i;
+            let mut has_dot = false;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !has_dot)) {
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                }
+                i += 1;
+            }
+            let tok = &val[start..i];
+            if has_dot && tok.len() > 1 {
+                let mut trimmed = tok.trim_end_matches('0');
+                if trimmed.ends_with('.') {
+                    // Never strip `.0` when the next byte starts a new decimal number (e.g. `1.0.5`),
+                    // otherwise two coordinates merge into `1.5`.
+                    if bytes.get(i) == Some(&b'.') {
+                        out.push_str(trimmed);
+                        out.push('0');
+                    } else {
+                        trimmed = trimmed.trim_end_matches('.');
+                        if trimmed.is_empty() {
+                            out.push('0');
+                        } else {
+                            out.push_str(trimmed);
+                        }
+                    }
+                } else {
+                    out.push_str(trimmed);
+                }
+            } else {
+                out.push_str(tok);
+            }
+        } else {
+            let c = val[i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// Quote-aware SVG tag sanitizer: strips editor attributes (`inkscape:*`, `sodipodi:*`, `data-name`)
+/// and trims redundant trailing decimal zeros in `d`, `points`, and `viewBox` attributes.
+fn strip_editor_svg_attrs(svg: &str) -> String {
+    let bytes = svg.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' && !svg[i..].starts_with("</") && !svg[i..].starts_with("<!") {
+            let start = i;
+            let mut in_quote = 0u8;
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if in_quote != 0 {
+                    if c == in_quote {
+                        in_quote = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    in_quote = c;
+                } else if c == b'>' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let tag = &svg[start..i];
+            let self_close = tag.ends_with("/>");
+            let inner = tag
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .trim_end_matches('/')
+                .trim();
+            let tb = inner.as_bytes();
+            let mut p = 0usize;
+            while p < tb.len() && !tb[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let tag_name = &inner[..p];
+            out.push('<');
+            out.push_str(tag_name);
+            while p < tb.len() {
+                while p < tb.len() && tb[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p >= tb.len() {
+                    break;
+                }
+                let name_start = p;
+                while p < tb.len() && tb[p] != b'=' && !tb[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                let attr_name = &inner[name_start..p];
+                while p < tb.len() && tb[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < tb.len() && tb[p] == b'=' {
+                    p += 1;
+                    while p < tb.len() && tb[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    let val_start = p;
+                    if p < tb.len() && (tb[p] == b'"' || tb[p] == b'\'') {
+                        let q = tb[p];
+                        p += 1;
+                        while p < tb.len() && tb[p] != q {
+                            p += 1;
+                        }
+                        if p < tb.len() {
+                            p += 1;
+                        }
+                        let val_end = if p > val_start + 1 && tb[p - 1] == q {
+                            p - 1
+                        } else {
+                            p
+                        };
+                        let raw_val = &inner[val_start + 1..val_end];
+                        if !is_editor_svg_attr(attr_name) {
+                            out.push(' ');
+                            out.push_str(attr_name);
+                            out.push('=');
+                            out.push(q as char);
+                            if matches!(
+                                attr_name.to_ascii_lowercase().as_str(),
+                                "d" | "points" | "viewbox"
+                            ) {
+                                out.push_str(&trim_decimal_zeros_in_value(raw_val));
+                            } else {
+                                out.push_str(raw_val);
+                            }
+                            out.push(q as char);
+                        }
+                    } else {
+                        while p < tb.len() && !tb[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if !is_editor_svg_attr(attr_name) {
+                            out.push(' ');
+                            out.push_str(attr_name);
+                            out.push('=');
+                            out.push_str(&inner[val_start..p]);
+                        }
+                    }
+                } else if !is_editor_svg_attr(attr_name) {
+                    out.push(' ');
+                    out.push_str(attr_name);
+                }
+            }
+            if self_close {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+            }
+        } else {
+            let c = svg[i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 /// Lightweight SVGO-style optimizer: removes XML decl, comments, `<metadata>`, `<title>`, `<desc>`,
-/// and collapses inter-tag whitespace cleanly.
+/// strips editor attributes (`inkscape:*`, `sodipodi:*`, `data-name`), trims trailing decimal zeros
+/// in geometry attributes, and collapses inter-tag whitespace cleanly.
 pub fn optimize_svg(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if !trimmed.to_ascii_lowercase().contains("<svg") {
@@ -403,6 +582,8 @@ pub fn optimize_svg(raw: &str) -> Result<String, &'static str> {
             s.replace_range(a..a + rel + close.len(), "");
         }
     }
+    // Strip editor-only attributes and redundant numeric trailing zeros.
+    let s = strip_editor_svg_attrs(&s);
     // Collapse whitespace between tags and trim runs
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = false;
@@ -917,10 +1098,20 @@ mod tests {
         assert_eq!(parse_any_color_rgb("#2563EB Primary"), Some(0x2563EB));
         assert_eq!(parse_any_color_rgb("not a color"), None);
 
-        let svg = r##"<?xml version="1.0"?><!-- figma --><svg viewBox="0 0 24 24"><title>Icon</title><path d="M0 0h24v24H0z" fill="#fff"/></svg>"##;
+        let svg = r##"<?xml version="1.0"?><!-- figma --><svg xmlns:inkscape="http://www.inkscape.org" viewBox="0.00 0.00 24.500 24.0"><title>Icon</title><path inkscape:label="layer1" data-name="bg" d="M0.00 0.00h24.50v24.00H0z" fill="#fff"/></svg>"##;
         let opt = optimize_svg(svg).unwrap();
         assert!(!opt.contains("<title>"));
         assert!(!opt.contains("<!--"));
+        assert!(!opt.contains("inkscape:"));
+        assert!(!opt.contains("data-name"));
+        assert!(opt.contains(r#"viewBox="0 0 24.5 24""#));
+        assert!(opt.contains(r#"d="M0 0h24.5v24H0z""#));
+        // Compact SVG numbers (`1.0.5`, `10.00.25`) must never merge into a single float.
+        let compact =
+            r##"<svg viewBox="0 0 10 10"><path d="M1.0.5 L10.00.25 24.500 0.00"/></svg>"##;
+        let opt_compact = optimize_svg(compact).unwrap();
+        assert!(opt_compact.contains(r#"d="M1.0.5 L10.0.25 24.5 0""#));
+        assert!(optimize_svg("plain text").is_err());
         let uri = svg_to_css_data_uri(svg).unwrap();
         assert!(uri.starts_with("url(\"data:image/svg+xml,%3Csvg"));
         assert!(uri.contains("%23fff"));

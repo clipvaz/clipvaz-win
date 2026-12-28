@@ -422,6 +422,20 @@ pub(crate) unsafe extern "system" fn preview_wnd_proc(
             }
             let mut ocr_toolbar_act: Option<u8> = None;
             if let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut() {
+                // Viewport-scoped 3D drag orbit start (after interactive bars/chips so buttons win).
+                let vp = ctx.preview_img_rect.get();
+                let cid = ctx.preview_clip_id;
+                if crate::popup_layout::rect_contains(vp, x, y)
+                    && let Some(ref mut p3d) = ctx.preview_3d
+                    && cid == Some(p3d.clip_id)
+                {
+                    p3d.dragging = true;
+                    p3d.drag_origin = (x, y);
+                    p3d.drag_last = (x, y);
+                    p3d.drag_moved = false;
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+                    return 0;
+                }
                 if ctx.ocr_overlay.is_some() {
                     let img_rc = ctx.preview_img_rect.get();
                     let dpi = ctx.dpi;
@@ -588,6 +602,37 @@ pub(crate) unsafe extern "system" fn preview_wnd_proc(
         if !ptr.is_null()
             && let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
         {
+            if ctx.preview_3d.as_ref().is_some_and(|m| m.dragging) {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let dark = ctx.dark;
+                let accent = ctx.palette.accent;
+                let mut should_paint = false;
+                if let Some(ref mut p3d) = ctx.preview_3d {
+                    if !p3d.drag_moved {
+                        let mdx = (x - p3d.drag_origin.0).abs();
+                        let mdy = (y - p3d.drag_origin.1).abs();
+                        if mdx >= 3 || mdy >= 3 {
+                            p3d.drag_moved = true;
+                        }
+                    }
+                    if p3d.drag_moved {
+                        let dx = (x - p3d.drag_last.0) as f32;
+                        let dy = (y - p3d.drag_last.1) as f32;
+                        p3d.drag_last = (x, y);
+                        p3d.orbit_by(dx * 0.012, dy * 0.012);
+                        p3d.render_frame(dark, accent);
+                        should_paint = true;
+                    }
+                }
+                if should_paint {
+                    unsafe {
+                        InvalidateRect(hwnd, null_mut(), 0);
+                        windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+                    }
+                }
+                return 0;
+            }
             if let Some(ch) = ctx.color_slider_dragging {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let srect_opt = ctx
@@ -661,6 +706,16 @@ pub(crate) unsafe extern "system" fn preview_wnd_proc(
         }
         return 0;
     }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+        if !ptr.is_null()
+            && let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
+            && let Some(ref mut p3d) = ctx.preview_3d
+        {
+            p3d.dragging = false;
+        }
+        return 0;
+    }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP {
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
         if !ptr.is_null() {
@@ -679,6 +734,13 @@ pub(crate) unsafe extern "system" fn preview_wnd_proc(
                 let dpi = ctx.effective_dpi();
                 let dip = |v: i32| (v * dpi + 48) / 96;
 
+                if let Some(ref mut p3d) = ctx.preview_3d
+                    && p3d.dragging
+                {
+                    p3d.dragging = false;
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+                    return 0;
+                }
                 if ctx.color_slider_dragging.take().is_some() {
                     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
                     return 0;
@@ -1120,6 +1182,31 @@ pub(crate) unsafe extern "system" fn preview_wnd_proc(
             && let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
         {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            if delta != 0
+                && ctx
+                    .preview_3d
+                    .as_ref()
+                    .is_some_and(|m| ctx.preview_clip_id == Some(m.clip_id))
+            {
+                let mut pt = windows_sys::Win32::Foundation::POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
+                if crate::popup_layout::rect_contains(ctx.preview_img_rect.get(), pt.x, pt.y) {
+                    let dark = ctx.dark;
+                    let accent = ctx.palette.accent;
+                    if let Some(ref mut p3d) = ctx.preview_3d {
+                        p3d.zoom_by((delta as f32 / 120.0) * 0.12);
+                        p3d.render_frame(dark, accent);
+                    }
+                    unsafe {
+                        InvalidateRect(hwnd, null_mut(), 0);
+                        windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+                    }
+                    return 0;
+                }
+            }
             let show_rendered = ctx
                 .preview_rich
                 .as_ref()
@@ -1400,6 +1487,7 @@ fn paint_preview_popover(hwnd: HWND, ctx: &WindowCtx) {
             right: (w - pad_x).max(pad_x + 16),
             bottom: (footer_top - pad_y).max(top_y + 16),
         };
+        ctx.preview_img_rect.set(img_rect);
         canvas.rounded_bordered_alpha(
             RECT {
                 left: img_rect.left - 1,
@@ -1420,6 +1508,24 @@ fn paint_preview_popover(hwnd: HWND, ctx: &WindowCtx) {
             p3d.height,
             &p3d.bgra_premul,
         );
+        let cap_txt = p3d.caption();
+        let cap_w = (canvas.measure_text_width(ctx.fonts.small, &cap_txt) + ctx.dip(12))
+            .min((img_rect.right - img_rect.left - ctx.dip(12)).max(ctx.dip(40)));
+        let cap_h = ctx.dip(18);
+        let cap_bg = RECT {
+            left: img_rect.left + ctx.dip(6),
+            top: img_rect.bottom - cap_h - ctx.dip(6),
+            right: img_rect.left + ctx.dip(6) + cap_w,
+            bottom: img_rect.bottom - ctx.dip(6),
+        };
+        canvas.rounded_bordered_alpha(cap_bg, ctx.dip(5), p.card_bg, 210, p.card_border, 160);
+        let cap_rc = RECT {
+            left: cap_bg.left + ctx.dip(6),
+            top: cap_bg.top,
+            right: cap_bg.right - ctx.dip(6),
+            bottom: cap_bg.bottom,
+        };
+        canvas.text(ctx.fonts.small, p.muted, cap_rc, &cap_txt);
     } else if let Some(media) = media_preview
         && media.kind == PreviewMediaKind::Audio
     {
@@ -1573,6 +1679,7 @@ fn paint_preview_popover(hwnd: HWND, ctx: &WindowCtx) {
         let dock_h = compute_smart_card_dock_h(ctx, Some(doc));
         let body_bottom = (footer_top - dock_h).max(content_top_y + ctx.dip(48));
         paint_rich_doc(&mut canvas, ctx, doc, w, content_top_y, body_bottom);
+        canvas.clear_clip_y();
         if dock_h > 0 {
             paint_smart_card_dock(&mut canvas, ctx, Some(doc), w, body_bottom, footer_top);
         }
@@ -3746,6 +3853,35 @@ fn handle_color_inspector_action(
     }
 }
 
+/// Pure DIP height calculation mirroring `paint_link_preview_card` so URL preview panels
+/// auto-fit tightly with zero trailing blank space whether OG banner is loaded, loading, or absent.
+pub(crate) fn compute_link_preview_content_height_dip(
+    width_dip: i32,
+    has_threat_banner: bool,
+    og_banner_dims: Option<(u32, u32)>,
+    is_loading: bool,
+    has_desc: bool,
+) -> i32 {
+    let mut h = 10; // top pad
+    if has_threat_banner {
+        h += 40 + 8;
+    }
+    if let Some((iw, ih)) = og_banner_dims
+        && iw > 0
+        && ih > 0
+    {
+        let avail_w = (width_dip - 24).max(120) as u64;
+        let banner_h = ((avail_w * ih as u64) / iw as u64).clamp(88, 176) as i32;
+        h += banner_h + 10;
+    } else if is_loading {
+        h += 76 + 10;
+    }
+    h += if has_desc { 118 } else { 78 };
+    h += 10; // gap before action bar
+    h += 28 + 12; // action bar + bottom pad
+    h + crate::popup::PREVIEW_FOOTER_DIP
+}
+
 pub(crate) fn paint_link_preview_card(
     canvas: &mut Canvas,
     ctx: &WindowCtx,
@@ -4015,6 +4151,7 @@ pub(crate) fn paint_link_preview_card(
         hits.push((md_rc, LinkCardAction::CopyText(md_link)));
     }
 
+    canvas.clear_clip_y();
     let content_h = (y + scroll - content_top) + btn_h + ctx.dip(10);
     *ctx.link_card_hits.borrow_mut() = hits;
     ctx.preview_max_scroll_px
@@ -5284,13 +5421,28 @@ fn paint_smart_card_dock(
                                 clipvaz_protocol::WireConvertKind::SvgOptimizeFile,
                                 clipvaz_protocol::WireConvertKind::SvgFileToDataUri,
                             ],
+                            "png" | "jpg" | "jpeg" | "webp" => vec![
+                                clipvaz_protocol::WireConvertKind::ImageStripAiLabels,
+                                clipvaz_protocol::WireConvertKind::ImageStripAllMetadata,
+                            ],
                             _ => Vec::new(),
                         }
                     };
                     if !doc_pills.is_empty() {
+                        let bucket = if matches!(
+                            doc_pills.first(),
+                            Some(
+                                clipvaz_protocol::WireConvertKind::ImageStripAiLabels
+                                    | clipvaz_protocol::WireConvertKind::ImageStripAllMetadata
+                            )
+                        ) {
+                            4
+                        } else {
+                            3
+                        };
                         let ordered_doc = crate::convert_cards::rank_last_used_first(
                             &doc_pills,
-                            ctx.last_convert_kind.get(&3).copied(),
+                            ctx.last_convert_kind.get(&bucket).copied(),
                         );
                         for kind in ordered_doc {
                             let lbl = match kind {
@@ -5308,6 +5460,12 @@ fn paint_smart_card_dock(
                                 clipvaz_protocol::WireConvertKind::DocConfigToToml => "→ TOML",
                                 clipvaz_protocol::WireConvertKind::SvgOptimizeFile => "Optimize",
                                 clipvaz_protocol::WireConvertKind::SvgFileToDataUri => "Data URI",
+                                clipvaz_protocol::WireConvertKind::ImageStripAiLabels => {
+                                    "Strip AI Meta"
+                                }
+                                clipvaz_protocol::WireConvertKind::ImageStripAllMetadata => {
+                                    "Strip All Meta"
+                                }
                                 _ => continue,
                             };
                             add_btn(
@@ -6976,6 +7134,7 @@ fn convert_category_for_kind(kind: clipvaz_protocol::WireConvertKind) -> Option<
         | K::DocConfigToToml
         | K::SvgOptimizeFile
         | K::SvgFileToDataUri => Some(3),
+        K::ImageStripAiLabels | K::ImageStripAllMetadata => Some(4),
         K::ArchiveCreateZip => None,
     }
 }
@@ -7166,5 +7325,21 @@ mod tests {
             assert!(eng.right < close.left);
             assert!(close.right <= img.right);
         }
+    }
+
+    #[test]
+    fn link_preview_autofit_height_eliminates_empty_space_without_og_banner() {
+        let compact = compute_link_preview_content_height_dip(420, false, None, false, true);
+        let loading = compute_link_preview_content_height_dip(420, false, None, true, true);
+        let with_og =
+            compute_link_preview_content_height_dip(420, false, Some((1280, 640)), false, true);
+        let with_warn = compute_link_preview_content_height_dip(420, true, None, false, true);
+        assert!(
+            compact < 220,
+            "failed/compact link should fit tightly, got {compact}"
+        );
+        assert!(loading > compact);
+        assert!(with_og > loading);
+        assert_eq!(with_warn, compact + 48);
     }
 }

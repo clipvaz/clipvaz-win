@@ -4627,7 +4627,58 @@ fn e2e_converters_csv_pdf_save_next_and_cancel_security() {
         );
     }
 
-    // 4. PdfCompressBalanced stages in tmp_dir, SaveConvertNextToOriginal succeeds, and traversal suffix fails.
+    // 4. Lossless PNG AI-label & all-metadata strip keeps source file untouched and preserves IDAT pixels.
+    let meta_png_path = work_dir.join("ai_sample.png");
+    let mut meta_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let push_chunk = |buf: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]| {
+        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(ctype);
+        buf.extend_from_slice(data);
+        buf.extend_from_slice(&[0u8; 4]);
+    };
+    push_chunk(&mut meta_png, b"IHDR", &[0u8; 13]);
+    push_chunk(&mut meta_png, b"caBX", b"c2pa-manifest");
+    push_chunk(&mut meta_png, b"tEXt", b"parameters\0prompt: cat");
+    push_chunk(&mut meta_png, b"tEXt", b"Author\0Bob");
+    push_chunk(&mut meta_png, b"IDAT", b"KEEP-PIXELS");
+    push_chunk(&mut meta_png, b"IEND", b"");
+    std::fs::write(&meta_png_path, &meta_png).expect("write ai png");
+
+    for (jid, kind, expect_author) in [
+        (110u64, WireConvertKind::ImageStripAiLabels, true),
+        (111u64, WireConvertKind::ImageStripAllMetadata, false),
+    ] {
+        let seq = client.seq();
+        let _ = client.send(Request::StartConvertJob {
+            sequence: seq,
+            job_id: jid,
+            kind,
+            input_paths: vec![meta_png_path.to_string_lossy().into_owned()],
+            range_arg: String::new(),
+            start_arg: String::new(),
+            end_arg: String::new(),
+            allow_remote: false,
+        });
+        let done = poll_until_done(&mut client, jid);
+        assert_eq!(
+            done.state,
+            WireConvertState::Done,
+            "{kind:?}: {:?}",
+            done.error
+        );
+        let out_bytes = std::fs::read(&done.output_paths[0]).expect("read stripped png");
+        assert!(out_bytes.windows(11).any(|w| w == b"KEEP-PIXELS"));
+        assert!(!out_bytes.windows(4).any(|w| w == b"caBX"));
+        assert!(!out_bytes.windows(10).any(|w| w == b"parameters"));
+        assert_eq!(out_bytes.windows(3).any(|w| w == b"Bob"), expect_author);
+        assert!(done.stage.contains("watermark"));
+    }
+    assert_eq!(
+        std::fs::read(&meta_png_path).expect("source intact"),
+        meta_png
+    );
+
+    // 5. PdfCompressBalanced stages in tmp_dir, SaveConvertNextToOriginal succeeds, and traversal suffix fails.
     let seq = client.seq();
     let _ = client.send(Request::StartConvertJob {
         sequence: seq,

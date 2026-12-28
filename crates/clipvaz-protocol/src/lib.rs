@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const FRAME_HEADER_BYTES: usize = 4;
-pub const MAX_FRAME_BODY_BYTES: usize = 1_048_576; // 1 MiB (P0-05/08 limit)
+/// Maximum IPC frame body size (8 MiB, strictly bounded before allocation; supports HiDPI preview thumbnails).
+pub const MAX_FRAME_BODY_BYTES: usize = 8_388_608;
 pub const MAX_QUERY_BYTES: usize = 4_096;
 pub const MAX_SOURCE_APP_BYTES: usize = 256;
 pub const MAX_PAGE_LIMIT: u32 = 50;
@@ -245,6 +246,8 @@ pub enum WireConvertKind {
     DocConfigToToml,
     SvgOptimizeFile,
     SvgFileToDataUri,
+    ImageStripAiLabels,
+    ImageStripAllMetadata,
 }
 
 /// Lifecycle state of an asynchronous file conversion job.

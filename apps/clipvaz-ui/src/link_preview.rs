@@ -11,7 +11,7 @@ use clipvaz_core::link_preview::{
 
 use crate::ipc_client::DaemonClient;
 
-const MAX_HTML_BYTES: usize = 64 * 1024;
+const MAX_HTML_BYTES: usize = 96 * 1024;
 const MAX_OG_IMAGE_BYTES: usize = 700 * 1024;
 const MAX_THUMB_W: u32 = 380;
 const MAX_THUMB_H: u32 = 190;

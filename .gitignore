@@ -63,6 +63,11 @@ threat_feeds_cache.txt
 __pycache__/
 *.py[cod]
 
+# Node / Astro landing page outputs
+node_modules/
+/web/dist/
+/web/.astro/
+
 # OS metadata, editors & local AI/code indexes
 .DS_Store
 Thumbs.db

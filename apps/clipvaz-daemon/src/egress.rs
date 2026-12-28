@@ -29,6 +29,7 @@ pub struct EgressPolicy {
     pub allow_private_ips: bool,
     pub max_redirects: u8,
     pub max_bytes: u64,
+    pub truncate_on_limit: bool,
     pub connect_timeout_ms: u32,
     pub total_timeout_ms: u32,
 }
@@ -40,6 +41,7 @@ impl EgressPolicy {
             allow_private_ips: false,
             max_redirects: 4,
             max_bytes,
+            truncate_on_limit: false,
             connect_timeout_ms: 15_000,
             total_timeout_ms,
         }
@@ -51,6 +53,7 @@ impl EgressPolicy {
             allow_private_ips: false,
             max_redirects: 2,
             max_bytes,
+            truncate_on_limit: true,
             connect_timeout_ms: 3_000,
             total_timeout_ms: 10_000,
         }
@@ -62,6 +65,7 @@ impl EgressPolicy {
             allow_private_ips,
             max_redirects: 0,
             max_bytes: 256 * 1024,
+            truncate_on_limit: false,
             connect_timeout_ms: 8_000,
             total_timeout_ms: 25_000,
         }
@@ -361,6 +365,7 @@ fn open_request(
 fn read_body_stream(
     req: *mut core::ffi::c_void,
     max_bytes: u64,
+    truncate_on_limit: bool,
     deadline: Instant,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), EgressError>,
@@ -392,12 +397,21 @@ fn read_body_stream(
         if read == 0 {
             break;
         }
-        total = total
+        let next_total = total
             .checked_add(read as u64)
             .ok_or(EgressError::TooLarge)?;
-        if total > max_bytes {
+        if next_total > max_bytes {
+            if truncate_on_limit {
+                let remaining = max_bytes.saturating_sub(total) as usize;
+                if remaining > 0 {
+                    sink(&buf[..remaining.min(read as usize)])?;
+                    total += remaining.min(read as usize) as u64;
+                }
+                break;
+            }
             return Err(EgressError::TooLarge);
         }
+        total = next_total;
         sink(&buf[..read as usize])?;
     }
     Ok(total)
@@ -425,7 +439,14 @@ fn execute_get_with_redirects(
         if !(200..300).contains(&status) {
             return Err(EgressError::HttpStatus(status));
         }
-        return read_body_stream(req.0, policy.max_bytes, deadline, cancel, sink);
+        return read_body_stream(
+            req.0,
+            policy.max_bytes,
+            policy.truncate_on_limit,
+            deadline,
+            cancel,
+            sink,
+        );
     }
     Err(EgressError::TooManyRedirects)
 }
@@ -504,10 +525,17 @@ pub fn post_json_bounded(
         return Err(EgressError::HttpStatus(status));
     }
     let mut out = Vec::new();
-    read_body_stream(req.0, policy.max_bytes, deadline, cancel, &mut |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    })?;
+    read_body_stream(
+        req.0,
+        policy.max_bytes,
+        policy.truncate_on_limit,
+        deadline,
+        cancel,
+        &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -572,5 +600,12 @@ mod tests {
             "https://example.com/a/b/next"
         );
         assert!(resolve_redirect("https://example.com/", "https://bad.com/\r\n").is_err());
+    }
+
+    #[test]
+    fn preview_get_truncates_on_limit_while_pack_and_ai_stay_strict() {
+        assert!(EgressPolicy::preview_get(96 * 1024).truncate_on_limit);
+        assert!(!EgressPolicy::download_pack(1024, 5_000).truncate_on_limit);
+        assert!(!EgressPolicy::ai_post(false).truncate_on_limit);
     }
 }

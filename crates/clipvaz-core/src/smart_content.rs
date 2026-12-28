@@ -46,7 +46,15 @@ pub enum TransformOp {
     Uppercase,
     Lowercase,
     TitleCase,
+    SentenceCase,
     TrimLines,
+    CollapseSpaces,
+    RemoveBlankLines,
+    OneSentencePerLine,
+    AddLineNumbers,
+    SortLinesAsc,
+    RemoveDuplicateLinesKeepOrder,
+    ReverseText,
     SortUniqueLines,
     JoinLines,
     UnwrapPdfParagraphs,
@@ -57,6 +65,7 @@ pub enum TransformOp {
     JsonStringEscape,
     JsonStringUnescape,
     HashSha256,
+    HashSha512,
     HashBlake3,
     HashMd5,
     CamelCase,
@@ -155,7 +164,15 @@ pub fn apply_transform(raw: &str, op: TransformOp) -> Result<String, &'static st
         TransformOp::Uppercase => Ok(raw.to_uppercase()),
         TransformOp::Lowercase => Ok(raw.to_lowercase()),
         TransformOp::TitleCase => Ok(to_title_case(raw)),
+        TransformOp::SentenceCase => Ok(to_sentence_case(raw)),
         TransformOp::TrimLines => Ok(trim_lines(raw)),
+        TransformOp::CollapseSpaces => Ok(collapse_extra_spaces(raw)),
+        TransformOp::RemoveBlankLines => Ok(remove_blank_lines(raw)),
+        TransformOp::OneSentencePerLine => Ok(one_sentence_per_line(raw)),
+        TransformOp::AddLineNumbers => Ok(add_line_numbers(raw)),
+        TransformOp::SortLinesAsc => Ok(sort_lines_asc(raw)),
+        TransformOp::RemoveDuplicateLinesKeepOrder => Ok(remove_duplicate_lines_keep_order(raw)),
+        TransformOp::ReverseText => Ok(reverse_text_chars(raw)),
         TransformOp::SortUniqueLines => Ok(sort_unique_lines(raw)),
         TransformOp::JoinLines => Ok(join_lines(raw)),
         TransformOp::UnwrapPdfParagraphs => Ok(unwrap_pdf_paragraphs(raw)),
@@ -166,6 +183,7 @@ pub fn apply_transform(raw: &str, op: TransformOp) -> Result<String, &'static st
         TransformOp::JsonStringEscape => Ok(crate::dev_tools::json_string_escape(raw)),
         TransformOp::JsonStringUnescape => crate::dev_tools::json_string_unescape(raw),
         TransformOp::HashSha256 => Ok(crate::dev_tools::sha256_hex(raw.as_bytes())),
+        TransformOp::HashSha512 => Ok(crate::dev_tools::sha512_hex(raw.as_bytes())),
         TransformOp::HashBlake3 => Ok(crate::dev_tools::blake3_hex(raw.as_bytes())),
         TransformOp::HashMd5 => Ok(crate::dev_tools::md5_hex(raw.as_bytes())),
         TransformOp::CamelCase => Ok(crate::role_tools::convert_identifier_case(
@@ -358,6 +376,178 @@ fn to_title_case(raw: &str) -> String {
         }
     }
     out
+}
+
+fn to_sentence_case(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut at_sentence_start = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            if at_sentence_start {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+                at_sentence_start = false;
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        } else {
+            out.push(ch);
+            if matches!(ch, '.' | '!' | '?' | '\n') {
+                at_sentence_start = true;
+            }
+        }
+    }
+    out
+}
+
+fn collapse_extra_spaces(raw: &str) -> String {
+    raw.split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut out = String::with_capacity(line.len());
+            let mut prev_ws = false;
+            for ch in line.chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !prev_ws {
+                        out.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_ws = false;
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn remove_blank_lines(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_common_abbrev(word_lower: &str) -> bool {
+    matches!(
+        word_lower,
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "prof"
+            | "sr"
+            | "jr"
+            | "st"
+            | "vs"
+            | "etc"
+            | "e.g"
+            | "i.e"
+            | "no"
+            | "vol"
+            | "fig"
+            | "al"
+            | "pt"
+            | "tbk"
+            | "jl"
+    )
+}
+
+fn one_sentence_per_line(raw: &str) -> String {
+    let normalized = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut sentences: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        cur.push(ch);
+        let is_term = matches!(ch, '.' | '!' | '?');
+        if is_term {
+            let mut look = i + 1;
+            while look < chars.len() && matches!(chars[look], '"' | '\'' | ')' | ']') {
+                cur.push(chars[look]);
+                look += 1;
+            }
+            let next_is_ws = look < chars.len() && chars[look].is_whitespace();
+            let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_after_ws_digit = look + 1 < chars.len() && chars[look + 1].is_ascii_digit();
+            let last_word = cur
+                .trim_end_matches(['.', '!', '?', '"', '\'', ')', ']'])
+                .rsplit(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let skip_split = ch == '.'
+                && (is_common_abbrev(&last_word)
+                    || (last_word.len() == 1
+                        && last_word.chars().all(|c| c.is_ascii_alphabetic()))
+                    || (prev_is_digit && next_after_ws_digit)
+                    || (look < chars.len() && chars[look].is_ascii_digit()));
+            if next_is_ws && !skip_split {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    sentences.push(s.to_owned());
+                }
+                cur.clear();
+                while look < chars.len() && chars[look].is_whitespace() {
+                    look += 1;
+                }
+                i = look;
+                continue;
+            }
+            i = look;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_owned());
+    }
+    sentences.join("\n")
+}
+
+fn add_line_numbers(raw: &str) -> String {
+    raw.lines()
+        .enumerate()
+        .map(|(idx, line)| format!("{}. {line}", idx + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sort_lines_asc(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    lines.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    lines.join("\n")
+}
+
+fn remove_duplicate_lines_keep_order(raw: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if seen.insert(line) {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+fn reverse_text_chars(raw: &str) -> String {
+    raw.chars().rev().collect()
 }
 
 fn trim_lines(raw: &str) -> String {
@@ -969,7 +1159,18 @@ mod tests {
             (TransformOp::Uppercase, "abc"),
             (TransformOp::Lowercase, "ABC"),
             (TransformOp::TitleCase, "hello world"),
+            (TransformOp::SentenceCase, "hELLO WORLD. tHIS IS rust!"),
             (TransformOp::TrimLines, "  a  \n  b  "),
+            (TransformOp::CollapseSpaces, "a   \t  b\n\nc  d"),
+            (TransformOp::RemoveBlankLines, "a\n\n  \nb"),
+            (TransformOp::OneSentencePerLine, "First. Second! Third?"),
+            (TransformOp::AddLineNumbers, "alpha\nbeta"),
+            (TransformOp::SortLinesAsc, "c\na\nb\na"),
+            (
+                TransformOp::RemoveDuplicateLinesKeepOrder,
+                "beta\nalpha\nbeta\ngamma",
+            ),
+            (TransformOp::ReverseText, "aé😀"),
             (TransformOp::SortUniqueLines, "b\na\nb"),
             (TransformOp::JoinLines, "a\nb"),
             (TransformOp::UnwrapPdfParagraphs, "para-\ngraph"),
@@ -980,6 +1181,7 @@ mod tests {
             (TransformOp::JsonStringEscape, "a\"b"),
             (TransformOp::JsonStringUnescape, "\"a\\\"b\""),
             (TransformOp::HashSha256, "clipvaz"),
+            (TransformOp::HashSha512, "clipvaz"),
             (TransformOp::HashBlake3, "clipvaz"),
             (TransformOp::HashMd5, "clipvaz"),
             (TransformOp::CamelCase, "hello_world"),
@@ -1046,5 +1248,62 @@ mod tests {
             let _ = apply_transform("", op);
             let _ = apply_transform("not-valid-input-🚀", op);
         }
+        // Specific behavioral assertions for basic cleanup transforms.
+        assert_eq!(
+            apply_transform(
+                "beta\nalpha\nbeta\ngamma\nalpha",
+                TransformOp::RemoveDuplicateLinesKeepOrder
+            )
+            .unwrap(),
+            "beta\nalpha\ngamma"
+        );
+        assert_eq!(
+            apply_transform("c\na\nb\na", TransformOp::SortLinesAsc).unwrap(),
+            "a\na\nb\nc"
+        );
+        assert_eq!(
+            apply_transform("foo   \t  bar\n\nbaz  qux", TransformOp::CollapseSpaces).unwrap(),
+            "foo bar\n\nbaz qux"
+        );
+        assert_eq!(
+            apply_transform("foo\n\n  \nbaz", TransformOp::RemoveBlankLines).unwrap(),
+            "foo\nbaz"
+        );
+        assert_eq!(
+            apply_transform("hELLO WORLD. tHIS IS rust! ok?", TransformOp::SentenceCase).unwrap(),
+            "Hello world. This is rust! Ok?"
+        );
+        assert_eq!(
+            apply_transform(
+                "First sentence. Second sentence! Third?",
+                TransformOp::OneSentencePerLine
+            )
+            .unwrap(),
+            "First sentence.\nSecond sentence!\nThird?"
+        );
+        assert_eq!(
+            apply_transform(
+                "Dr. Smith arrived. Next day!",
+                TransformOp::OneSentencePerLine
+            )
+            .unwrap(),
+            "Dr. Smith arrived.\nNext day!"
+        );
+        assert_eq!(
+            apply_transform("alpha\nbeta", TransformOp::AddLineNumbers).unwrap(),
+            "1. alpha\n2. beta"
+        );
+        assert_eq!(
+            apply_transform("aé😀", TransformOp::ReverseText).unwrap(),
+            "😀éa"
+        );
+        let oversized = "a".repeat(MAX_TRANSFORM_BYTES + 1);
+        assert!(apply_transform(&oversized, TransformOp::ReverseText).is_err());
+        assert_eq!(
+            apply_transform("abc", TransformOp::HashSha512)
+                .unwrap()
+                .len(),
+            128
+        );
     }
 }
