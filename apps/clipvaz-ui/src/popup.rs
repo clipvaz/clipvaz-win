@@ -98,6 +98,35 @@ const EDIT_ID: isize = 101;
 const SUBVIEW_TITLE_ID: isize = 103;
 const SUBVIEW_BODY_ID: isize = 104;
 pub(crate) const PREVIEW_EDIT_ID: isize = 102;
+pub(crate) const PREVIEW_FIND_ID: isize = 109;
+pub(crate) const PREVIEW_REPLACE_ID: isize = 110;
+
+/// State for the inline Find & Replace bar docked inside the preview panel.
+#[derive(Debug, Default)]
+pub(crate) struct InlineFindState {
+    pub(crate) open: bool,
+    pub(crate) show_replace: bool,
+    pub(crate) query: String,
+    pub(crate) replace: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) use_regex: bool,
+    pub(crate) matches: Vec<clipvaz_core::mini_tools::MatchSpan>,
+    pub(crate) active_idx: usize,
+    pub(crate) error: Option<&'static str>,
+}
+
+/// Interactive button hit-targets inside the inline Find & Replace bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineFindHit {
+    ToggleReplace,
+    ToggleCase,
+    ToggleRegex,
+    Prev,
+    Next,
+    Close,
+    ReplaceOne,
+    ReplaceAll,
+}
 const CARET_TIMER_ID: usize = 1;
 pub(crate) const PREVIEW_LEAVE_TIMER_ID: usize = 2;
 pub(crate) const PREVIEW_ANIM_TIMER_ID: usize = 3;
@@ -244,6 +273,7 @@ pub(crate) const ADDON_INSTALL_TIMER_ID: usize = 13;
 pub(crate) const ADDON_INSTALL_POLL_MS: u32 = 120;
 pub(crate) const BG_OP_POLL_TIMER_ID: usize = 14;
 pub(crate) const OCR_ADDON_POLL_TIMER_ID: usize = 25;
+pub(crate) const FFMPEG_ADDON_POLL_TIMER_ID: usize = 29;
 pub(crate) const BG_OP_POLL_MS: u32 = 60;
 const BG_OP_TIMEOUT_MS: u128 = 30_000;
 const PLACEHOLDER_CYCLE_TIMER_ID: usize = 15;
@@ -497,6 +527,8 @@ pub(crate) struct SettingsViewCache {
     pub ocr_accurate_installed: bool,
     pub ocr_accurate_disk_bytes: u64,
     pub ocr_installing: bool,
+    pub ffmpeg_managed_installed: bool,
+    pub ffmpeg_disk_bytes: u64,
 }
 
 impl Default for SettingsViewCache {
@@ -517,6 +549,8 @@ impl Default for SettingsViewCache {
             ocr_accurate_installed: false,
             ocr_accurate_disk_bytes: 0,
             ocr_installing: false,
+            ffmpeg_managed_installed: false,
+            ffmpeg_disk_bytes: 0,
             ignore_next_copy: false,
             custom_blacklist: Vec::new(),
             ignore_patterns: Vec::new(),
@@ -578,11 +612,27 @@ impl Drop for LoadedFontSpecimen {
 pub(crate) type MediaMetaCache = HashMap<String, (Option<String>, Option<u64>)>;
 type FxFetchResult = Option<(String, Vec<(String, f64)>)>;
 
+/// Interactive Before/After review state for image Auto-Trim inside the Preview Panel.
+pub(crate) struct TrimPreviewState {
+    pub(crate) clip_id: u64,
+    pub(crate) orig_w: u32,
+    pub(crate) orig_h: u32,
+    pub(crate) orig_bgra: Vec<u8>,
+    pub(crate) trim_w: u32,
+    pub(crate) trim_h: u32,
+    pub(crate) trim_bgra: Vec<u8>,
+    pub(crate) show_after: bool,
+}
+
 pub(crate) struct WindowCtx {
     pub(crate) hwnd: HWND,
     pub(crate) edit_hwnd: HWND,
     pub(crate) preview_hwnd: HWND,
     pub(crate) preview_edit_hwnd: HWND,
+    pub(crate) preview_find_hwnd: HWND,
+    pub(crate) preview_replace_hwnd: HWND,
+    pub(crate) inline_find: InlineFindState,
+    pub(crate) inline_find_hits: RefCell<Vec<(RECT, InlineFindHit)>>,
     pub(crate) sel_bar: Option<crate::selection_bar::SelectionBarHost>,
     pub(crate) preview_bg_brush: HBRUSH,
     pub(crate) subview_field_brush: HBRUSH,
@@ -613,6 +663,8 @@ pub(crate) struct WindowCtx {
     pub(crate) preview_table_sort: Option<(usize, bool)>,
     pub(crate) preview_url_disabled_params: Vec<usize>,
     pub(crate) preview_img_palette: Option<(u64, Vec<u32>)>,
+    pub(crate) preview_can_trim: Option<(u64, bool)>,
+    pub(crate) trim_preview: Option<TrimPreviewState>,
     pub(crate) preview_regex_test: Option<(u64, String, bool)>,
     pub(crate) preview_copied_key: Option<(String, Instant)>,
     pub(crate) preview_note: Option<(u64, String)>,
@@ -681,6 +733,7 @@ pub(crate) struct WindowCtx {
     pub(crate) in_menu: bool,
     pub(crate) drag_origin: Option<(u64, i32, i32)>,
     pub(crate) search_drag_origin: Option<(i32, i32)>,
+    pub(crate) cat_drag_origin: Option<(i32, i32)>,
     pub(crate) drag_consumed_click: bool,
     pub(crate) target_hwnd: u64,
     pub(crate) target_pid: u32,
@@ -718,6 +771,11 @@ pub(crate) struct WindowCtx {
     pub(crate) subview_hits: RefCell<Vec<(RECT, crate::subview_ui::SubViewHit)>>,
     pub(crate) subview_title_hwnd: HWND,
     pub(crate) subview_body_hwnd: HWND,
+    pub(crate) subview_title_host: Option<crate::popup_chrome::FieldHost>,
+    pub(crate) subview_body_host: Option<crate::popup_chrome::FieldHost>,
+    pub(crate) subview_title_rc: Option<RECT>,
+    pub(crate) subview_body_rc: Option<RECT>,
+    pub(crate) mention_popup: Option<crate::popup_chrome::MentionPopup>,
     pub(crate) settings_cache: SettingsViewCache,
     pub(crate) settings_scroll_px: i32,
     pub(crate) settings_max_scroll_px: std::cell::Cell<i32>,
@@ -737,6 +795,9 @@ pub(crate) struct WindowCtx {
     pub(crate) presentation: clipvaz_protocol::WirePresentationState,
     pub(crate) ws_pill_rect: std::cell::Cell<Option<RECT>>,
     pub(crate) ffmpeg_available: Option<bool>,
+    pub(crate) ffmpeg_installing: bool,
+    pub(crate) ffmpeg_install_pct: u8,
+    pub(crate) ffmpeg_install_verifying: bool,
     pub(crate) color_compare_swapped: bool,
     pub(crate) color_edit_clip_id: Option<u64>,
     pub(crate) color_edit_rgb: Option<u32>,
@@ -834,13 +895,13 @@ impl WindowCtx {
             return self.dip(200);
         }
         if self.preview_font.is_some() {
-            return self.dip(240);
+            return self.dip(240) + chip_top_reserve;
         }
         if self.preview_3d.is_some() {
-            return self.dip(340);
+            return self.dip(340) + chip_top_reserve;
         }
         if self.preview_media.is_some() {
-            return self.dip(240);
+            return self.dip(240) + chip_top_reserve;
         }
         let img_dims = self
             .preview_anim
@@ -857,13 +918,15 @@ impl WindowCtx {
             let draw_w = (width_dip - 20).max(160) as f32;
             let draw_h = ((oh.max(1) as f32 * draw_w) / ow.max(1) as f32)
                 .round()
-                .clamp(96.0, 620.0) as i32;
+                .clamp(96.0, 720.0) as i32;
             let img_bar = if !self.redact_mode && self.ocr_overlay.is_none() {
                 30
             } else {
                 0
             };
-            return self.dip(draw_h + 20 + img_bar + PREVIEW_FOOTER_DIP) + dock_h;
+            return self.dip(draw_h + 20 + img_bar + PREVIEW_FOOTER_DIP)
+                + chip_top_reserve
+                + dock_h;
         }
 
         let show_rendered = rich_ref.is_some() && self.preview_render_mode && !self.preview_dirty;
@@ -871,8 +934,10 @@ impl WindowCtx {
             && show_rendered
         {
             return match doc.kind {
-                clipvaz_core::rich_preview::RichPreviewKind::Color => self.dip(468) + dock_h,
-                clipvaz_core::rich_preview::RichPreviewKind::Url => self.dip(368) + dock_h,
+                clipvaz_core::rich_preview::RichPreviewKind::Color => self.dip(536) + dock_h,
+                clipvaz_core::rich_preview::RichPreviewKind::Url => {
+                    self.dip(368) + chip_top_reserve + dock_h
+                }
                 _ => {
                     let rich_h_dip =
                         crate::popup_layout::estimate_rich_blocks_height_dip(doc, width_dip);
@@ -885,23 +950,55 @@ impl WindowCtx {
         let lines =
             crate::popup_layout::count_text_wrapped_lines(&self.preview_text, chars_per_line)
                 as i32;
-        self.dip((lines * 18 + 24 + PREVIEW_FOOTER_DIP).max(108)) + chip_top_reserve + dock_h
+        let find_bar_h = crate::preview_popover::compute_inline_find_bar_h(self);
+        self.dip((lines * 18 + 24 + PREVIEW_FOOTER_DIP).max(108))
+            + chip_top_reserve
+            + find_bar_h
+            + dock_h
     }
 
-    /// Repositions the preview edit child control to fit the current preview panel bounds.
+    /// Repositions the preview edit and inline Find & Replace child controls cleanly inside `preview_hwnd`.
     pub(crate) fn layout_preview_children(&self, pw: i32, ph: i32) {
         if self.preview_edit_hwnd.is_null() {
             return;
         }
+        let item_id = self.preview_clip_id.unwrap_or(0);
+        let non_text = self.state.multi_selected.len() >= 2
+            || self.preview_sensitive_item
+            || self
+                .preview_thumb
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_anim
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_font
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_media
+                .as_ref()
+                .is_some_and(|m| m.clip_id == item_id)
+            || self
+                .preview_3d
+                .as_ref()
+                .is_some_and(|m| m.clip_id == item_id);
         unsafe {
-            if self.state.multi_selected.len() >= 2 {
+            if non_text {
                 ShowWindow(self.preview_edit_hwnd, SW_HIDE);
+                if !self.preview_find_hwnd.is_null() {
+                    ShowWindow(self.preview_find_hwnd, SW_HIDE);
+                }
+                if !self.preview_replace_hwnd.is_null() {
+                    ShowWindow(self.preview_replace_hwnd, SW_HIDE);
+                }
                 return;
             }
             let pad_x = self.dip(10);
             let pad_y = self.dip(8);
             let footer_h = self.dip(PREVIEW_FOOTER_DIP);
-            let item_id = self.preview_clip_id.unwrap_or(0);
             let rich_ref = self
                 .preview_rich
                 .as_ref()
@@ -910,12 +1007,55 @@ impl WindowCtx {
             let dock_h = crate::preview_popover::compute_smart_card_dock_h(self, rich_ref);
             let chip_top_reserve =
                 crate::preview_popover::compute_preview_chips_bar_height(self, pw);
+            let find_bar_h = crate::preview_popover::compute_inline_find_bar_h(self);
+            if find_bar_h > 0 {
+                let lay = crate::preview_popover::compute_inline_find_layout(
+                    pw,
+                    chip_top_reserve,
+                    self.inline_find.show_replace,
+                    |v| self.dip(v),
+                );
+                if !self.preview_find_hwnd.is_null() {
+                    let rc = lay.find_input;
+                    MoveWindow(
+                        self.preview_find_hwnd,
+                        rc.left + self.dip(6),
+                        rc.top + self.dip(2),
+                        (rc.right - rc.left - self.dip(12)).max(24),
+                        (rc.bottom - rc.top - self.dip(4)).max(14),
+                        1,
+                    );
+                    ShowWindow(self.preview_find_hwnd, SW_SHOW);
+                }
+                if !self.preview_replace_hwnd.is_null() {
+                    if let Some(rc) = lay.replace_input {
+                        MoveWindow(
+                            self.preview_replace_hwnd,
+                            rc.left + self.dip(6),
+                            rc.top + self.dip(2),
+                            (rc.right - rc.left - self.dip(12)).max(24),
+                            (rc.bottom - rc.top - self.dip(4)).max(14),
+                            1,
+                        );
+                        ShowWindow(self.preview_replace_hwnd, SW_SHOW);
+                    } else {
+                        ShowWindow(self.preview_replace_hwnd, SW_HIDE);
+                    }
+                }
+            } else {
+                if !self.preview_find_hwnd.is_null() {
+                    ShowWindow(self.preview_find_hwnd, SW_HIDE);
+                }
+                if !self.preview_replace_hwnd.is_null() {
+                    ShowWindow(self.preview_replace_hwnd, SW_HIDE);
+                }
+            }
             MoveWindow(
                 self.preview_edit_hwnd,
                 pad_x,
-                pad_y + chip_top_reserve,
+                pad_y + chip_top_reserve + find_bar_h,
                 (pw - pad_x * 2).max(40),
-                (ph - footer_h - dock_h - pad_y * 2 - chip_top_reserve).max(24),
+                (ph - footer_h - dock_h - pad_y * 2 - chip_top_reserve - find_bar_h).max(24),
                 1,
             );
         }
@@ -987,6 +1127,17 @@ impl WindowCtx {
                     1,
                 );
             }
+            if !self.preview_find_hwnd.is_null() {
+                SendMessageW(self.preview_find_hwnd, 0x0030, new_fonts.small as WPARAM, 1);
+            }
+            if !self.preview_replace_hwnd.is_null() {
+                SendMessageW(
+                    self.preview_replace_hwnd,
+                    0x0030,
+                    new_fonts.small as WPARAM,
+                    1,
+                );
+            }
         }
         self.fonts = new_fonts;
     }
@@ -1020,11 +1171,28 @@ impl WindowCtx {
             self.apply_preview_syntax_colors();
         }
         let fbg = Palette::field_bg(dark);
+        if let Some(ref mut h) = self.subview_title_host {
+            h.set_theme(fbg, palette.fg);
+        }
+        if let Some(ref mut h) = self.subview_body_host {
+            h.set_theme(fbg, palette.fg);
+        }
         if !self.subview_title_hwnd.is_null() {
             crate::rich_edit::configure(self.subview_title_hwnd, fbg, palette.fg, self.fonts.body);
         }
         if !self.subview_body_hwnd.is_null() {
             crate::rich_edit::configure(self.subview_body_hwnd, fbg, palette.fg, self.fonts.body);
+        }
+        if !self.preview_find_hwnd.is_null() {
+            crate::rich_edit::configure(self.preview_find_hwnd, fbg, palette.fg, self.fonts.small);
+        }
+        if !self.preview_replace_hwnd.is_null() {
+            crate::rich_edit::configure(
+                self.preview_replace_hwnd,
+                fbg,
+                palette.fg,
+                self.fonts.small,
+            );
         }
     }
 
@@ -1046,7 +1214,10 @@ impl WindowCtx {
 
     /// Re-applies native `RichEdit` syntax coloring & font to `preview_edit_hwnd` (zero flicker).
     pub(crate) fn apply_preview_syntax_colors(&self) {
-        if self.preview_edit_hwnd.is_null() || !crate::rich_edit::is_available() {
+        if self.preview_edit_hwnd.is_null()
+            || !crate::rich_edit::is_available()
+            || unsafe { IsWindowVisible(self.preview_edit_hwnd) } == 0
+        {
             return;
         }
         let lang = self.preview_code_lang();
@@ -1402,6 +1573,32 @@ impl WindowCtx {
         self.state.effective_kind_filter(&parsed)
     }
 
+    /// Keeps `category_scroll_px` within bounds after window resize and optionally reveals `reveal_filter`.
+    pub(crate) fn clamp_category_scroll(&mut self, reveal_filter: Option<Option<ClipKindFilter>>) {
+        if !self.is_category_bar_visible() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let bar_top = self.dip(LIST_TOP_DIP) - self.dip(2);
+        let cat = CategoryBarLayout::compute(
+            CategoryBarParams {
+                width: rc.right,
+                margin: self.dip(MARGIN_DIP),
+                top: bar_top,
+                counts: self.state.category_counts,
+                active_filter: self.current_effective_category(),
+                is_id: self.state.is_id(),
+                scroll_x: self.category_scroll_px,
+            },
+            |v| self.dip(v),
+        );
+        self.category_scroll_px = match reveal_filter {
+            Some(target) => cat.scroll_into_view(target, self.dip(22)),
+            None => cat.scroll_x,
+        };
+    }
+
     /// Applies a category filter cleanly without conflicting with search-bar `#kind` tokens.
     /// Any existing `#img`/`#url`/etc. token is stripped while preserving free-text & other operators.
     pub(crate) fn set_category_filter(&mut self, filter: Option<ClipKindFilter>) {
@@ -1420,12 +1617,67 @@ impl WindowCtx {
         self.scroll_px = 0.0;
         self.scroll_target_px = 0.0;
         self.refresh_query();
+        self.clamp_category_scroll(Some(filter));
         self.clamp_scroll();
         self.invalidate();
     }
 
     /// Effective top Y coordinate of the history list (shifts down when category bar is open).
     /// Loads live daemon settings into `settings_cache` before painting `Route::Settings`.
+    pub(crate) fn start_ffmpeg_addon_install_ui(&mut self) {
+        let Some(st) = self
+            .client
+            .as_mut()
+            .and_then(|c| c.install_ffmpeg_addon().ok())
+        else {
+            self.state.notice = Some("Daemon unavailable — cannot download FFmpeg".to_owned());
+            self.invalidate();
+            return;
+        };
+        match st.phase {
+            clipvaz_protocol::AddonInstallPhase::Completed => {
+                self.ffmpeg_available = Some(true);
+                self.ffmpeg_installing = false;
+                self.settings_cache.ffmpeg_managed_installed = true;
+                self.settings_cache.ffmpeg_disk_bytes = st.downloaded_bytes;
+                self.state.notice = Some("FFmpeg ready — media conversions unlocked".to_owned());
+            }
+            clipvaz_protocol::AddonInstallPhase::Downloading
+            | clipvaz_protocol::AddonInstallPhase::Verifying => {
+                self.ffmpeg_installing = true;
+                self.ffmpeg_install_verifying =
+                    st.phase == clipvaz_protocol::AddonInstallPhase::Verifying;
+                let total = st.total_bytes.max(1);
+                self.ffmpeg_install_pct =
+                    ((st.downloaded_bytes.saturating_mul(100)) / total).min(100) as u8;
+                self.state.notice =
+                    Some("Downloading FFmpeg (~114 MB, SHA-256 verified)…".to_owned());
+                unsafe {
+                    SetTimer(self.hwnd, FFMPEG_ADDON_POLL_TIMER_ID, 250, None);
+                }
+            }
+            _ => {
+                self.state.notice = Some("Failed to start FFmpeg download".to_owned());
+            }
+        }
+        self.invalidate();
+    }
+
+    pub(crate) fn cancel_ffmpeg_addon_install_ui(&mut self) {
+        let _ = self
+            .client
+            .as_mut()
+            .and_then(|c| c.cancel_ffmpeg_addon_install().ok());
+        unsafe {
+            KillTimer(self.hwnd, FFMPEG_ADDON_POLL_TIMER_ID);
+        }
+        self.ffmpeg_installing = false;
+        self.ffmpeg_install_verifying = false;
+        self.ffmpeg_install_pct = 0;
+        self.state.notice = Some("FFmpeg download cancelled".to_owned());
+        self.invalidate();
+    }
+
     pub(crate) fn refresh_settings_cache(&mut self) {
         let Some(client) = self.client.as_mut() else {
             return;
@@ -1464,6 +1716,11 @@ impl WindowCtx {
                     | clipvaz_protocol::AddonInstallPhase::Verifying
             );
         }
+        if let Ok((avail, managed, bytes)) = client.probe_ffmpeg_tier3() {
+            self.ffmpeg_available = Some(avail);
+            self.settings_cache.ffmpeg_managed_installed = managed;
+            self.settings_cache.ffmpeg_disk_bytes = bytes;
+        }
         if let Ok(armed) = client.get_ignore_next_copy() {
             self.settings_cache.ignore_next_copy = armed;
         }
@@ -1494,7 +1751,7 @@ impl WindowCtx {
         self.settings_cache.ui_ram_bytes = current_ui_working_set_bytes();
     }
 
-    /// Pushes an in-window sub-view (`QrView`, `TemplateEditor`, `FindReplace`, `Settings`)
+    /// Pushes an in-window sub-view (`QrView`, `TemplateEditor`, `Settings`)
     /// onto `view_stack` while preserving 100% of `MainList` state (tab, query, scroll, selection).
     pub(crate) fn push_route(&mut self, route: crate::view_router::Route) {
         if matches!(
@@ -1592,6 +1849,157 @@ impl WindowCtx {
         self.invalidate();
     }
 
+    /// Returns `true` if `other` belongs to an owned subview `FieldHost`, editor, or `@mention` popup.
+    pub(crate) fn is_owned_subview_window(&self, other: HWND) -> bool {
+        if other.is_null() {
+            return false;
+        }
+        other == self.subview_title_hwnd
+            || other == self.subview_body_hwnd
+            || self
+                .subview_title_host
+                .as_ref()
+                .is_some_and(|h| h.matches(other))
+            || self
+                .subview_body_host
+                .as_ref()
+                .is_some_and(|h| h.matches(other))
+            || self
+                .mention_popup
+                .as_ref()
+                .is_some_and(|m| m.matches(other))
+    }
+
+    /// Hides both native subview editors, their opaque `FieldHost` wrappers, and `@mention` popup.
+    pub(crate) fn hide_subview_fields(&mut self) {
+        self.subview_title_rc = None;
+        self.subview_body_rc = None;
+        if let Some(ref mut mp) = self.mention_popup {
+            mp.hide();
+        }
+        unsafe {
+            if !self.subview_title_hwnd.is_null() {
+                ShowWindow(self.subview_title_hwnd, SW_HIDE);
+            }
+            if !self.subview_body_hwnd.is_null() {
+                ShowWindow(self.subview_body_hwnd, SW_HIDE);
+            }
+        }
+        if let Some(ref h) = self.subview_title_host {
+            h.hide();
+        }
+        if let Some(ref h) = self.subview_body_host {
+            h.hide();
+        }
+    }
+
+    /// Repositions visible `FieldHost` windows on `WM_MOVE` without resetting text or caret.
+    pub(crate) fn reposition_subview_hosts(&self) {
+        if let (Some(rc), Some(host)) = (self.subview_title_rc, self.subview_title_host.as_ref()) {
+            host.place_in_owner(self.hwnd, rc);
+        }
+        if let (Some(rc), Some(host)) = (self.subview_body_rc, self.subview_body_host.as_ref()) {
+            host.place_in_owner(self.hwnd, rc);
+        }
+    }
+
+    /// Shows and places a subview input inside its opaque `FieldHost` (zero `MARGINS(-1)` gray slab).
+    fn place_subview_field(&mut self, is_body: bool, rc: RECT, text: &str) -> usize {
+        let wide: Vec<u16> = OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let (ctrl, host_opt) = if is_body {
+            self.subview_body_rc = Some(rc);
+            (self.subview_body_hwnd, self.subview_body_host.as_ref())
+        } else {
+            self.subview_title_rc = Some(rc);
+            (self.subview_title_hwnd, self.subview_title_host.as_ref())
+        };
+        if !ctrl.is_null() {
+            unsafe {
+                SetWindowTextW(ctrl, wide.as_ptr());
+                if let Some(host) = host_opt {
+                    host.place_in_owner(self.hwnd, rc);
+                } else {
+                    MoveWindow(
+                        ctrl,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        1,
+                    );
+                }
+                ShowWindow(ctrl, SW_SHOW);
+            }
+        }
+        wide.len().saturating_sub(1)
+    }
+
+    /// Syncs the floating `@mention` autocomplete dropdown directly over `subview_body_host`.
+    pub(crate) fn sync_template_mention_popup(&mut self) {
+        if !matches!(
+            self.view_stack.current(),
+            crate::view_router::Route::TemplateEditor(_)
+        ) || self.subview_body_hwnd.is_null()
+        {
+            if let Some(ref mut mp) = self.mention_popup {
+                mp.hide();
+            }
+            return;
+        }
+        let Some(anchor_rc) = self.subview_body_rc else {
+            if let Some(ref mut mp) = self.mention_popup {
+                mp.hide();
+            }
+            return;
+        };
+        let live_body = read_window_text(self.subview_body_hwnd).replace("\r\n", "\n");
+        let (_, caret) = crate::rich_edit::get_selection(self.subview_body_hwnd);
+        let mention =
+            clipvaz_core::template::resolve_template_mentions(&live_body, caret.max(0) as usize);
+        if let Some(m) = mention {
+            let dark = self.dark;
+            let eff = self.effective_dpi();
+            let pal = self.palette;
+            if let Some(ref mut mp) = self.mention_popup {
+                mp.show(anchor_rc, dark, eff, pal, &m);
+            }
+        } else if let Some(ref mut mp) = self.mention_popup {
+            mp.hide();
+        }
+    }
+
+    /// Inserts the selected `@mention` token as an inline chip inside `subview_body_hwnd`.
+    pub(crate) fn apply_mention_token(&mut self, start_u16: i32, end_u16: i32, token: &str) {
+        if self.subview_body_hwnd.is_null() {
+            return;
+        }
+        crate::rich_edit::replace_range(self.subview_body_hwnd, start_u16, end_u16, token);
+        let updated = read_window_text(self.subview_body_hwnd).replace("\r\n", "\n");
+        let dark = self.dark;
+        let fg = self.palette.fg;
+        let accent = self.palette.accent;
+        crate::rich_edit::apply_template_chip_colors(
+            self.subview_body_hwnd,
+            &updated,
+            dark,
+            Palette::field_bg(dark),
+            fg,
+            accent,
+        );
+        if let Some(ref mut mp) = self.mention_popup {
+            mp.hide();
+        }
+        if let crate::view_router::Route::TemplateEditor(tf) = self.view_stack.current_mut() {
+            tf.body = updated;
+            tf.error = None;
+        }
+        unsafe { SetFocus(self.subview_body_hwnd) };
+        self.invalidate();
+    }
+
     /// Positions, populates, and focuses native child `EDIT` controls for active in-window forms.
     pub(crate) fn sync_subview_controls(&mut self) {
         let mut rc = RECT::default();
@@ -1604,15 +2012,8 @@ impl WindowCtx {
         let body_top = hdr_h + self.dip(10);
         let body_bot = (h - foot_h - self.dip(8)).max(body_top + self.dip(40));
 
-        // Hide form inputs by default
-        unsafe {
-            if !self.subview_title_hwnd.is_null() {
-                ShowWindow(self.subview_title_hwnd, SW_HIDE);
-            }
-            if !self.subview_body_hwnd.is_null() {
-                ShowWindow(self.subview_body_hwnd, SW_HIDE);
-            }
-        }
+        // Hide form inputs + opaque hosts by default
+        self.hide_subview_fields();
 
         if !self.subview_title_hwnd.is_null() {
             unsafe {
@@ -1624,28 +2025,9 @@ impl WindowCtx {
                 );
             }
         }
-        if let Some(sheet) = self.view_stack.overlay() {
-            let layout = crate::view_router::overlay_layout(sheet, w, h, |v| self.dip(v));
-            let place = |hwnd: HWND, rc: RECT, text: &str| {
-                let wide: Vec<u16> = OsStr::new(text)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    SetWindowTextW(hwnd, wide.as_ptr());
-                    MoveWindow(
-                        hwnd,
-                        rc.left,
-                        rc.top,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                        1,
-                    );
-                    ShowWindow(hwnd, SW_SHOW);
-                }
-                wide.len().saturating_sub(1)
-            };
-            match sheet {
+        if let Some(sheet) = self.view_stack.overlay().cloned() {
+            let layout = crate::view_router::overlay_layout(&sheet, w, h, |v| self.dip(v));
+            match &sheet {
                 crate::view_router::OverlaySheet::Confirm(_) => {}
                 crate::view_router::OverlaySheet::TemplateVars(tv) => {
                     if let Some(trc) = layout.title_rc
@@ -1656,7 +2038,7 @@ impl WindowCtx {
                             .get(tv.active_idx)
                             .map(String::as_str)
                             .unwrap_or("");
-                        place(self.subview_title_hwnd, trc, cur_val);
+                        self.place_subview_field(false, trc, cur_val);
                         unsafe { SetFocus(self.subview_title_hwnd) };
                     }
                 }
@@ -1672,7 +2054,7 @@ impl WindowCtx {
                                 0,
                             );
                         }
-                        place(self.subview_title_hwnd, trc, "");
+                        self.place_subview_field(false, trc, "");
                         unsafe { SetFocus(self.subview_title_hwnd) };
                     }
                 }
@@ -1680,20 +2062,20 @@ impl WindowCtx {
                     if let Some(trc) = layout.title_rc
                         && !self.subview_title_hwnd.is_null()
                     {
-                        place(self.subview_title_hwnd, trc, &cp.arg1);
+                        self.place_subview_field(false, trc, &cp.arg1);
                         unsafe { SetFocus(self.subview_title_hwnd) };
                     }
                     if let Some(brc) = layout.body_rc
                         && !self.subview_body_hwnd.is_null()
                     {
-                        place(self.subview_body_hwnd, brc, &cp.arg2);
+                        self.place_subview_field(true, brc, &cp.arg2);
                     }
                 }
                 crate::view_router::OverlaySheet::WorkspaceName(ws) => {
                     if let Some(trc) = layout.title_rc
                         && !self.subview_title_hwnd.is_null()
                     {
-                        place(self.subview_title_hwnd, trc, &ws.name);
+                        self.place_subview_field(false, trc, &ws.name);
                         unsafe { SetFocus(self.subview_title_hwnd) };
                     }
                 }
@@ -1701,7 +2083,7 @@ impl WindowCtx {
                     if let Some(trc) = layout.title_rc
                         && !self.subview_title_hwnd.is_null()
                     {
-                        let end_pos = place(self.subview_title_hwnd, trc, &rs.name);
+                        let end_pos = self.place_subview_field(false, trc, &rs.name);
                         unsafe {
                             SetFocus(self.subview_title_hwnd);
                             SendMessageW(self.subview_title_hwnd, EM_SETSEL, 0, end_pos as LPARAM);
@@ -1712,7 +2094,7 @@ impl WindowCtx {
                     if let Some(trc) = layout.title_rc
                         && !self.subview_title_hwnd.is_null()
                     {
-                        place(self.subview_title_hwnd, trc, &cn.note);
+                        self.place_subview_field(false, trc, &cn.note);
                         unsafe { SetFocus(self.subview_title_hwnd) };
                     }
                 }
@@ -1720,103 +2102,54 @@ impl WindowCtx {
             return;
         }
 
-        match self.view_stack.current() {
+        let current_route = self.view_stack.current().clone();
+        match current_route {
             crate::view_router::Route::TemplateEditor(tf) => {
-                let wt: Vec<u16> = OsStr::new(&tf.title)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let wb: Vec<u16> = OsStr::new(&tf.body.replace("\r\n", "\n").replace('\n', "\r\n"))
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    if !self.subview_title_hwnd.is_null() {
-                        SetWindowTextW(self.subview_title_hwnd, wt.as_ptr());
-                        MoveWindow(
-                            self.subview_title_hwnd,
-                            m + self.dip(8),
-                            body_top + self.dip(22),
-                            (w - m * 2 - self.dip(16)).max(40),
-                            self.dip(20),
-                            1,
-                        );
-                        ShowWindow(self.subview_title_hwnd, SW_SHOW);
-                    }
-                    if !self.subview_body_hwnd.is_null() {
-                        let fbg = Palette::field_bg(self.dark);
-                        crate::rich_edit::configure(
-                            self.subview_body_hwnd,
-                            fbg,
-                            self.palette.fg,
-                            self.fonts.body,
-                        );
-                        SetWindowTextW(self.subview_body_hwnd, wb.as_ptr());
-                        let by = body_top + self.dip(79);
-                        let body_box_bot = (body_bot - self.dip(26)).max(by + self.dip(56));
-                        MoveWindow(
-                            self.subview_body_hwnd,
-                            m + self.dip(8),
-                            by + self.dip(6),
-                            (w - m * 2 - self.dip(16)).max(40),
-                            (body_box_bot - by - self.dip(12)).max(self.dip(44)),
-                            1,
-                        );
-                        crate::rich_edit::apply_template_chip_colors(
-                            self.subview_body_hwnd,
-                            &tf.body,
-                            self.dark,
-                            fbg,
-                            self.palette.fg,
-                            self.palette.accent,
-                        );
-                        ShowWindow(self.subview_body_hwnd, SW_SHOW);
-                    }
-                    let focus_target = if tf.focus_body && !self.subview_body_hwnd.is_null() {
-                        self.subview_body_hwnd
-                    } else {
-                        self.subview_title_hwnd
-                    };
-                    if !focus_target.is_null() {
-                        SetFocus(focus_target);
-                    }
+                let body_crlf = tf.body.replace("\r\n", "\n").replace('\n', "\r\n");
+                let trc = RECT {
+                    left: m + self.dip(8),
+                    top: body_top + self.dip(22),
+                    right: m + self.dip(8) + (w - m * 2 - self.dip(16)).max(40),
+                    bottom: body_top + self.dip(42),
+                };
+                if !self.subview_title_hwnd.is_null() {
+                    self.place_subview_field(false, trc, &tf.title);
                 }
-            }
-            crate::view_router::Route::FindReplace(fr) => {
-                let wf: Vec<u16> = OsStr::new(&fr.find)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let wr: Vec<u16> = OsStr::new(&fr.replace)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    if !self.subview_title_hwnd.is_null() {
-                        SetWindowTextW(self.subview_title_hwnd, wf.as_ptr());
-                        MoveWindow(
-                            self.subview_title_hwnd,
-                            m + self.dip(8),
-                            body_top + self.dip(22),
-                            (w - m * 2 - self.dip(16)).max(40),
-                            self.dip(20),
-                            1,
-                        );
-                        ShowWindow(self.subview_title_hwnd, SW_SHOW);
-                        SetFocus(self.subview_title_hwnd);
-                    }
-                    if !self.subview_body_hwnd.is_null() {
-                        SetWindowTextW(self.subview_body_hwnd, wr.as_ptr());
-                        MoveWindow(
-                            self.subview_body_hwnd,
-                            m + self.dip(8),
-                            body_top + self.dip(76),
-                            (w - m * 2 - self.dip(16)).max(40),
-                            self.dip(20),
-                            1,
-                        );
-                        ShowWindow(self.subview_body_hwnd, SW_SHOW);
-                    }
+                if !self.subview_body_hwnd.is_null() {
+                    let fbg = Palette::field_bg(self.dark);
+                    crate::rich_edit::configure(
+                        self.subview_body_hwnd,
+                        fbg,
+                        self.palette.fg,
+                        self.fonts.body,
+                    );
+                    let by = body_top + self.dip(79);
+                    let body_box_bot = (body_bot - self.dip(40)).max(by + self.dip(56));
+                    let brc = RECT {
+                        left: m + self.dip(8),
+                        top: by + self.dip(6),
+                        right: m + self.dip(8) + (w - m * 2 - self.dip(16)).max(40),
+                        bottom: by
+                            + self.dip(6)
+                            + (body_box_bot - by - self.dip(12)).max(self.dip(44)),
+                    };
+                    self.place_subview_field(true, brc, &body_crlf);
+                    crate::rich_edit::apply_template_chip_colors(
+                        self.subview_body_hwnd,
+                        &tf.body,
+                        self.dark,
+                        fbg,
+                        self.palette.fg,
+                        self.palette.accent,
+                    );
+                }
+                let focus_target = if tf.focus_body && !self.subview_body_hwnd.is_null() {
+                    self.subview_body_hwnd
+                } else {
+                    self.subview_title_hwnd
+                };
+                if !focus_target.is_null() {
+                    unsafe { SetFocus(focus_target) };
                 }
             }
             crate::view_router::Route::OcrView(ocr) => {
@@ -1841,24 +2174,17 @@ impl WindowCtx {
                         + self.dip(8)
                         + if has_chips { self.dip(26) } else { 0 };
                     let editor_bot = (body_bot - self.dip(18)).max(editor_top + self.dip(60));
-                    let wb: Vec<u16> =
-                        OsStr::new(&ocr.text.replace("\r\n", "\n").replace('\n', "\r\n"))
-                            .encode_wide()
-                            .chain(std::iter::once(0))
-                            .collect();
-                    unsafe {
-                        SetWindowTextW(self.subview_body_hwnd, wb.as_ptr());
-                        MoveWindow(
-                            self.subview_body_hwnd,
-                            m + self.dip(8),
-                            editor_top + self.dip(6),
-                            (w - m * 2 - self.dip(16)).max(40),
-                            (editor_bot - editor_top - self.dip(12)).max(self.dip(44)),
-                            1,
-                        );
-                        ShowWindow(self.subview_body_hwnd, SW_SHOW);
-                        SetFocus(self.subview_body_hwnd);
-                    }
+                    let body_crlf = ocr.text.replace("\r\n", "\n").replace('\n', "\r\n");
+                    let brc = RECT {
+                        left: m + self.dip(8),
+                        top: editor_top + self.dip(6),
+                        right: m + self.dip(8) + (w - m * 2 - self.dip(16)).max(40),
+                        bottom: editor_top
+                            + self.dip(6)
+                            + (editor_bot - editor_top - self.dip(12)).max(self.dip(44)),
+                    };
+                    self.place_subview_field(true, brc, &body_crlf);
+                    unsafe { SetFocus(self.subview_body_hwnd) };
                 }
             }
             crate::view_router::Route::MainList => {
@@ -2653,7 +2979,7 @@ impl WindowCtx {
             );
         }
         self.state.notice = Some(if self.state.mini_mode {
-            "Mini Mode pinned (M to unpin)".to_owned()
+            "Mini Mode pinned".to_owned()
         } else {
             "Normal popup mode".to_owned()
         });
@@ -3497,60 +3823,289 @@ impl WindowCtx {
         Some((self.preview_hwnd, self.preview_edit_hwnd))
     }
 
-    /// Applies bounded Plain or Regex Find & Replace to the currently previewed text clip or Scratchpad.
-    pub(crate) fn apply_find_replace(
-        &mut self,
-        find: &str,
-        replace: &str,
-        use_regex: bool,
-    ) -> Option<(HWND, HWND, bool)> {
-        let src = if self.scratchpad_active {
+    /// Returns true if the current preview clip supports inline Find & Replace.
+    pub(crate) fn preview_find_eligible(&self) -> bool {
+        let item_id = self.preview_clip_id.unwrap_or(0);
+        let non_text = self.state.multi_selected.len() >= 2
+            || self.preview_sensitive_item
+            || self
+                .preview_thumb
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_anim
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_font
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item_id)
+            || self
+                .preview_media
+                .as_ref()
+                .is_some_and(|m| m.clip_id == item_id)
+            || self
+                .preview_3d
+                .as_ref()
+                .is_some_and(|m| m.clip_id == item_id);
+        !non_text && (self.scratchpad_active || !self.preview_text.is_empty())
+    }
+
+    fn preview_live_text(&self) -> String {
+        if (self.scratchpad_active || self.preview_dirty) && !self.preview_edit_hwnd.is_null() {
             read_window_text(self.preview_edit_hwnd).replace("\r\n", "\n")
-        } else if !self.preview_text.is_empty() {
-            self.preview_text.clone()
         } else {
-            return None;
+            self.preview_text.clone()
+        }
+    }
+
+    fn snapshot_preview_undo(&mut self, label: &str) {
+        if self.scratchpad_active {
+            return;
+        }
+        let Some(cid) = self.preview_clip_id else {
+            return;
         };
-        match clipvaz_core::mini_tools::find_and_replace(&src, find, replace, use_regex) {
-            Ok((updated, count)) => {
-                if count == 0 {
-                    self.state.notice = Some("No matches found".to_owned());
-                    self.invalidate();
-                    return None;
-                }
-                if self.scratchpad_active {
-                    self.scratchpad_text = updated.clone();
+        if self
+            .preview_undo_backup
+            .as_ref()
+            .is_none_or(|(id, _, _)| *id != cid)
+        {
+            let orig = (!self.preview_text.is_empty()).then(|| self.preview_text.clone());
+            self.preview_undo_backup = Some((cid, orig, label.to_owned()));
+        } else if let Some((_, _, ref mut lbl)) = self.preview_undo_backup {
+            *lbl = label.to_owned();
+        }
+    }
+
+    fn highlight_active_find_match(&self) {
+        if self.preview_edit_hwnd.is_null() {
+            return;
+        }
+        let Some(&sp) = self.inline_find.matches.get(self.inline_find.active_idx) else {
+            return;
+        };
+        unsafe {
+            SendMessageW(
+                self.preview_edit_hwnd,
+                EM_SETSEL,
+                sp.utf16_start,
+                sp.utf16_end as LPARAM,
+            );
+            SendMessageW(
+                self.preview_edit_hwnd,
+                0x00B7, /* EM_SCROLLCARET */
+                0,
+                0,
+            );
+        }
+    }
+
+    pub(crate) fn recompute_inline_find(&mut self, select_active: bool) {
+        if !self.inline_find.open || !self.preview_find_eligible() {
+            self.inline_find.matches.clear();
+            self.inline_find.active_idx = 0;
+            self.inline_find.error = None;
+            return;
+        }
+        let src = self.preview_live_text();
+        let opts = clipvaz_core::mini_tools::FindOptions {
+            case_sensitive: self.inline_find.case_sensitive,
+            use_regex: self.inline_find.use_regex,
+        };
+        match clipvaz_core::mini_tools::find_matches(&src, &self.inline_find.query, opts) {
+            Ok(matches) => {
+                self.inline_find.error = None;
+                self.inline_find.active_idx = if matches.is_empty() {
+                    0
                 } else {
-                    self.preview_text = updated.clone();
-                    self.preview_dirty = true;
-                    if let Some(cid) = self.preview_clip_id {
-                        self.preview_rich =
-                            clipvaz_core::rich_preview::build_rich_preview(&updated, None, false)
-                                .map(|d| (cid, d));
-                    }
+                    self.inline_find.active_idx.min(matches.len() - 1)
+                };
+                self.inline_find.matches = matches;
+                if select_active {
+                    self.highlight_active_find_match();
                 }
-                if !self.preview_edit_hwnd.is_null() {
-                    let win_text = updated.replace('\n', "\r\n");
-                    let wide: Vec<u16> = OsStr::new(&win_text)
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    unsafe { SetWindowTextW(self.preview_edit_hwnd, wide.as_ptr()) };
-                }
-                self.state.notice = Some(format!(
-                    "Replaced {count} match{}",
-                    if count == 1 { "" } else { "es" }
-                ));
-                self.invalidate();
-                let show_rendered = !self.scratchpad_active
-                    && self.preview_render_mode
-                    && self.preview_rich.is_some();
-                Some((self.preview_hwnd, self.preview_edit_hwnd, show_rendered))
             }
             Err(err) => {
-                self.state.notice = Some(err.to_owned());
+                self.inline_find.matches.clear();
+                self.inline_find.active_idx = 0;
+                self.inline_find.error = Some(err);
+            }
+        }
+    }
+
+    pub(crate) fn open_inline_find(&mut self, show_replace: bool) {
+        if !self.preview_find_eligible() || self.preview_hwnd.is_null() {
+            return;
+        }
+        // Switch rendered Markdown/code into editable syntax-colored view so EM_SETSEL highlights live.
+        if self.preview_render_mode && self.preview_rich.is_some() && !self.rendered_inline_edit {
+            self.rendered_inline_edit = true;
+            if !self.preview_edit_hwnd.is_null() {
+                unsafe { ShowWindow(self.preview_edit_hwnd, SW_SHOW) };
+            }
+            self.apply_preview_syntax_colors();
+        }
+        // Pre-fill single-line selection (<= 80 chars) when opening Find fresh.
+        if !self.inline_find.open && !self.preview_edit_hwnd.is_null() {
+            let full = read_window_text(self.preview_edit_hwnd);
+            let wide: Vec<u16> = OsStr::new(&full).encode_wide().collect();
+            let (s, e) = read_edit_selection(self.preview_edit_hwnd, wide.len());
+            if s < e && e - s <= 80 {
+                let sel = String::from_utf16_lossy(&wide[s..e]).replace("\r\n", "\n");
+                if !sel.is_empty() && !sel.contains('\n') {
+                    self.inline_find.query = sel.clone();
+                    if !self.preview_find_hwnd.is_null() {
+                        let sw: Vec<u16> = OsStr::new(&sel)
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        unsafe { SetWindowTextW(self.preview_find_hwnd, sw.as_ptr()) };
+                    }
+                }
+            }
+        }
+        self.inline_find.open = true;
+        if show_replace {
+            self.inline_find.show_replace = true;
+        }
+        self.recompute_inline_find(true);
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.preview_hwnd, &mut rc) };
+        if rc.right > 0 && rc.bottom > 0 {
+            self.layout_preview_children(rc.right, rc.bottom);
+        }
+        let focus_hwnd = if show_replace
+            && !self.inline_find.query.is_empty()
+            && !self.preview_replace_hwnd.is_null()
+        {
+            self.preview_replace_hwnd
+        } else {
+            self.preview_find_hwnd
+        };
+        if !focus_hwnd.is_null() {
+            unsafe {
+                SetFocus(focus_hwnd);
+                SendMessageW(focus_hwnd, EM_SETSEL, 0, -1isize as LPARAM);
+            }
+        }
+        unsafe { InvalidateRect(self.preview_hwnd, null_mut(), 0) };
+    }
+
+    pub(crate) fn close_inline_find(&mut self, restore_focus: bool) {
+        if !self.inline_find.open {
+            return;
+        }
+        self.inline_find.open = false;
+        self.inline_find.matches.clear();
+        self.inline_find.active_idx = 0;
+        self.inline_find.error = None;
+        self.inline_find_hits.borrow_mut().clear();
+        if !self.preview_find_hwnd.is_null() {
+            unsafe { ShowWindow(self.preview_find_hwnd, SW_HIDE) };
+        }
+        if !self.preview_replace_hwnd.is_null() {
+            unsafe { ShowWindow(self.preview_replace_hwnd, SW_HIDE) };
+        }
+        if !self.preview_hwnd.is_null() {
+            let mut rc = RECT::default();
+            unsafe { GetClientRect(self.preview_hwnd, &mut rc) };
+            if rc.right > 0 && rc.bottom > 0 {
+                self.layout_preview_children(rc.right, rc.bottom);
+            }
+            unsafe { InvalidateRect(self.preview_hwnd, null_mut(), 0) };
+        }
+        if restore_focus && !self.preview_edit_hwnd.is_null() {
+            unsafe { SetFocus(self.preview_edit_hwnd) };
+        }
+    }
+
+    pub(crate) fn step_inline_find(&mut self, delta: isize) {
+        let len = self.inline_find.matches.len();
+        if len == 0 {
+            return;
+        }
+        let next =
+            ((self.inline_find.active_idx as isize + delta).rem_euclid(len as isize)) as usize;
+        self.inline_find.active_idx = next;
+        self.highlight_active_find_match();
+        if !self.preview_hwnd.is_null() {
+            unsafe { InvalidateRect(self.preview_hwnd, null_mut(), 0) };
+        }
+    }
+
+    fn apply_replaced_preview_text(&mut self, updated: String, notice: String) {
+        if self.scratchpad_active {
+            self.scratchpad_text = updated.clone();
+        } else {
+            self.preview_text = updated.clone();
+            self.preview_dirty = true;
+            if let Some(cid) = self.preview_clip_id {
+                self.preview_rich =
+                    clipvaz_core::rich_preview::build_rich_preview(&updated, None, false)
+                        .map(|d| (cid, d));
+            }
+        }
+        if !self.preview_edit_hwnd.is_null() {
+            let win_text = updated.replace('\n', "\r\n");
+            let wide: Vec<u16> = OsStr::new(&win_text)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe { SetWindowTextW(self.preview_edit_hwnd, wide.as_ptr()) };
+        }
+        self.state.notice = Some(notice);
+        self.recompute_inline_find(true);
+        self.invalidate();
+        if !self.preview_hwnd.is_null() {
+            unsafe { InvalidateRect(self.preview_hwnd, null_mut(), 0) };
+        }
+    }
+
+    pub(crate) fn apply_inline_replace_one(&mut self) {
+        let Some(&sp) = self.inline_find.matches.get(self.inline_find.active_idx) else {
+            return;
+        };
+        let src = self.preview_live_text();
+        let updated = clipvaz_core::mini_tools::replace_single(&src, sp, &self.inline_find.replace);
+        self.snapshot_preview_undo("Replace");
+        self.apply_replaced_preview_text(updated, "Replaced 1 match".to_owned());
+    }
+
+    pub(crate) fn apply_inline_replace_all(&mut self) {
+        if self.inline_find.query.is_empty() || self.inline_find.matches.is_empty() {
+            return;
+        }
+        let src = self.preview_live_text();
+        let opts = clipvaz_core::mini_tools::FindOptions {
+            case_sensitive: self.inline_find.case_sensitive,
+            use_regex: self.inline_find.use_regex,
+        };
+        match clipvaz_core::mini_tools::find_and_replace_opts(
+            &src,
+            &self.inline_find.query,
+            &self.inline_find.replace,
+            opts,
+        ) {
+            Ok((updated, count)) if count > 0 => {
+                self.snapshot_preview_undo("Replace All");
+                self.apply_replaced_preview_text(
+                    updated,
+                    format!(
+                        "Replaced {count} match{}",
+                        if count == 1 { "" } else { "es" }
+                    ),
+                );
+            }
+            Ok(_) => {
+                self.state.notice = Some("No matches found".to_owned());
                 self.invalidate();
-                None
+            }
+            Err(err) => {
+                self.inline_find.error = Some(err);
+                if !self.preview_hwnd.is_null() {
+                    unsafe { InvalidateRect(self.preview_hwnd, null_mut(), 0) };
+                }
             }
         }
     }
@@ -3566,6 +4121,17 @@ impl WindowCtx {
         if !self.preview_hwnd.is_null() {
             unsafe { ShowWindow(self.preview_hwnd, SW_HIDE) };
         }
+        if !self.preview_find_hwnd.is_null() {
+            unsafe { ShowWindow(self.preview_find_hwnd, SW_HIDE) };
+        }
+        if !self.preview_replace_hwnd.is_null() {
+            unsafe { ShowWindow(self.preview_replace_hwnd, SW_HIDE) };
+        }
+        self.inline_find.open = false;
+        self.inline_find.matches.clear();
+        self.inline_find.active_idx = 0;
+        self.inline_find.error = None;
+        self.inline_find_hits.borrow_mut().clear();
         unsafe {
             KillTimer(self.hwnd, PREVIEW_ANIM_TIMER_ID);
             KillTimer(self.hwnd, GIF_ANIM_TIMER_ID);
@@ -3636,7 +4202,11 @@ impl WindowCtx {
             self.hide_preview();
             return None;
         }
-        if self.preview_dirty || self.redact_mode || self.ocr_overlay.is_some() {
+        if self.preview_dirty
+            || self.redact_mode
+            || self.ocr_overlay.is_some()
+            || self.trim_preview.is_some()
+        {
             return None;
         }
         if self.preview_hwnd.is_null() || self.in_menu || self.state.privacy_blur {
@@ -3664,6 +4234,31 @@ impl WindowCtx {
             self.preview_table_sort = None;
             self.preview_regex_test = None;
             self.preview_copied_key = None;
+            // Clear all per-clip preview slots so moving from text/URL/color/media to an image
+            // (or vice versa) never leaks stale Quick Copy chips, notes, palettes, or thumbnails.
+            self.preview_chips = clipvaz_core::smart_chips::ClipSmartChips::default();
+            self.preview_note = None;
+            self.preview_img_palette = None;
+            self.preview_can_trim = None;
+            self.trim_preview = None;
+            self.preview_text.clear();
+            self.preview_sel_chars = 0;
+            self.preview_dirty = false;
+            self.preview_rich = None;
+            self.preview_thumb = None;
+            self.preview_anim = None;
+            self.preview_anim_frame = 0;
+            self.preview_font = None;
+            self.preview_media = None;
+            self.preview_3d = None;
+            self.preview_scroll_px = 0;
+            self.preview_max_scroll_px.set(0);
+            if !self.preview_edit_hwnd.is_null() {
+                unsafe {
+                    ShowWindow(self.preview_edit_hwnd, SW_HIDE);
+                    SetWindowTextW(self.preview_edit_hwnd, w!(""));
+                }
+            }
         }
         let Some(item) = self.state.items.iter().find(|i| i.id == hover_id) else {
             self.fade_out_preview();
@@ -3710,7 +4305,12 @@ impl WindowCtx {
                 self.ffmpeg_available = self
                     .client
                     .as_mut()
-                    .and_then(|c| c.probe_ffmpeg_tier3().ok());
+                    .and_then(|c| c.probe_ffmpeg_tier3().ok())
+                    .map(|(avail, managed, bytes)| {
+                        self.settings_cache.ffmpeg_managed_installed = managed;
+                        self.settings_cache.ffmpeg_disk_bytes = bytes;
+                        avail
+                    });
             }
             item.preview.clone()
         } else {
@@ -3965,8 +4565,8 @@ impl WindowCtx {
                 unsafe { ShowWindow(self.preview_edit_hwnd, SW_SHOW) };
             }
         } else if is_image {
-            const IMAGE_PREVIEW_MAX_W_DIP: i32 = 420;
-            const IMAGE_PREVIEW_MAX_H_DIP: i32 = 340;
+            const IMAGE_PREVIEW_MAX_W_DIP: i32 = 960;
+            const IMAGE_PREVIEW_MAX_H_DIP: i32 = 720;
             unsafe { KillTimer(self.hwnd, MODEL3D_ANIM_TIMER_ID) };
             self.preview_3d = None;
             self.preview_font = None;
@@ -4030,7 +4630,7 @@ impl WindowCtx {
                 let fetched = self
                     .client
                     .as_mut()
-                    .and_then(|c| c.get_clip_thumbnail(item_id, 580, 380).ok());
+                    .and_then(|c| c.get_clip_thumbnail(item_id, 600, 400).ok());
                 self.preview_thumb = fetched.map(|t| (item_id, t));
                 self.preview_img_palette = self.preview_thumb.as_ref().map(|(id, t)| {
                     (
@@ -4042,13 +4642,28 @@ impl WindowCtx {
                         ),
                     )
                 });
+                self.preview_can_trim = self.preview_thumb.as_ref().map(|(id, t)| {
+                    (
+                        *id,
+                        clipvaz_core::image_dib::auto_trim_bounds(
+                            &t.bgra_premul,
+                            t.width,
+                            t.height,
+                            8,
+                        )
+                        .is_some(),
+                    )
+                });
             }
             self.preview_clip_id = Some(item_id);
             self.preview_text.clear();
             self.preview_dirty = false;
             self.preview_sel_chars = 0;
             if !self.preview_edit_hwnd.is_null() {
-                unsafe { ShowWindow(self.preview_edit_hwnd, SW_HIDE) };
+                unsafe {
+                    ShowWindow(self.preview_edit_hwnd, SW_HIDE);
+                    SetWindowTextW(self.preview_edit_hwnd, w!(""));
+                }
             }
             let dims = self
                 .preview_anim
@@ -4064,7 +4679,7 @@ impl WindowCtx {
                 let src_h = oh.max(1) as f32;
                 let scale = (IMAGE_PREVIEW_MAX_W_DIP as f32 / src_w)
                     .min(IMAGE_PREVIEW_MAX_H_DIP as f32 / src_h);
-                let draw_w = ((src_w * scale).round() as i32).clamp(180, IMAGE_PREVIEW_MAX_W_DIP);
+                let draw_w = ((src_w * scale).round() as i32).clamp(320, IMAGE_PREVIEW_MAX_W_DIP);
                 let draw_h = ((src_h * scale).round() as i32).clamp(96, IMAGE_PREVIEW_MAX_H_DIP);
                 desired_image_w_dip = Some(draw_w + 20);
                 desired_image_h_dip = Some(draw_h + 20 + PREVIEW_FOOTER_DIP);
@@ -4242,9 +4857,9 @@ impl WindowCtx {
             *id == item_id && d.kind == clipvaz_core::rich_preview::RichPreviewKind::Color
         });
         let ideal_w_px = self.dip(desired_image_w_dip.unwrap_or(if is_color_rich {
-            404
+            440
         } else if is_image {
-            420
+            960
         } else {
             PREVIEW_WIDTH_DIP
         }));
@@ -4753,6 +5368,13 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         }
     }
 
+    let init_field_bg = Palette::field_bg(dark);
+    let mut subview_title_host =
+        crate::popup_chrome::FieldHost::new(hwnd, init_field_bg, palette.fg);
+    let mut subview_body_host =
+        crate::popup_chrome::FieldHost::new(hwnd, init_field_bg, palette.fg);
+    let title_parent = subview_title_host.as_ref().map_or(hwnd, |h| h.hwnd);
+    let body_parent = subview_body_host.as_ref().map_or(hwnd, |h| h.hwnd);
     let subview_title_hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -4763,7 +5385,7 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             0,
             100,
             scale(20),
-            hwnd,
+            title_parent,
             SUBVIEW_TITLE_ID as _,
             hinstance,
             null_mut(),
@@ -4783,13 +5405,19 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             0,
             100,
             scale(90),
-            hwnd,
+            body_parent,
             SUBVIEW_BODY_ID as _,
             hinstance,
             null_mut(),
         )
     };
-    let init_field_bg = Palette::field_bg(dark);
+    if let Some(ref mut h) = subview_title_host {
+        h.set_child(subview_title_hwnd);
+    }
+    if let Some(ref mut h) = subview_body_host {
+        h.set_child(subview_body_hwnd);
+    }
+    let mention_popup = crate::popup_chrome::MentionPopup::new(hwnd, dark, eff_dpi, palette);
     if !subview_title_hwnd.is_null() {
         crate::rich_edit::configure(subview_title_hwnd, init_field_bg, palette.fg, fonts.body);
     }
@@ -4848,6 +5476,54 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
     } else {
         null_mut()
     };
+    let preview_find_hwnd = if !preview_hwnd.is_null() {
+        let fh = unsafe {
+            CreateWindowExW(
+                0,
+                crate::rich_edit::window_class(),
+                w!(""),
+                WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                scale(120),
+                scale(20),
+                preview_hwnd,
+                PREVIEW_FIND_ID as _,
+                hinstance,
+                null_mut(),
+            )
+        };
+        if !fh.is_null() {
+            crate::rich_edit::configure(fh, Palette::field_bg(dark), palette.fg, fonts.small);
+        }
+        fh
+    } else {
+        null_mut()
+    };
+    let preview_replace_hwnd = if !preview_hwnd.is_null() {
+        let rh = unsafe {
+            CreateWindowExW(
+                0,
+                crate::rich_edit::window_class(),
+                w!(""),
+                WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                scale(120),
+                scale(20),
+                preview_hwnd,
+                PREVIEW_REPLACE_ID as _,
+                hinstance,
+                null_mut(),
+            )
+        };
+        if !rh.is_null() {
+            crate::rich_edit::configure(rh, Palette::field_bg(dark), palette.fg, fonts.small);
+        }
+        rh
+    } else {
+        null_mut()
+    };
     let preview_bg_brush = unsafe { CreateSolidBrush(rgb_to_colorref(palette.bg)) };
     let field_bg = Palette::field_bg(dark);
     let subview_field_brush = unsafe { CreateSolidBrush(rgb_to_colorref(field_bg)) };
@@ -4859,6 +5535,10 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         edit_hwnd,
         preview_hwnd,
         preview_edit_hwnd,
+        preview_find_hwnd,
+        preview_replace_hwnd,
+        inline_find: InlineFindState::default(),
+        inline_find_hits: RefCell::new(Vec::new()),
         sel_bar: None,
         preview_bg_brush,
         subview_field_brush,
@@ -4888,6 +5568,8 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         preview_table_sort: None,
         preview_url_disabled_params: Vec::new(),
         preview_img_palette: None,
+        preview_can_trim: None,
+        trim_preview: None,
         preview_regex_test: None,
         preview_copied_key: None,
         preview_note: None,
@@ -4971,6 +5653,7 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         in_menu: false,
         drag_origin: None,
         search_drag_origin: None,
+        cat_drag_origin: None,
         drag_consumed_click: false,
         target_hwnd: prior_hwnd as usize as u64,
         target_pid: prior_pid,
@@ -5008,6 +5691,11 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         subview_hits: RefCell::new(Vec::new()),
         subview_title_hwnd,
         subview_body_hwnd,
+        subview_title_host,
+        subview_body_host,
+        subview_title_rc: None,
+        subview_body_rc: None,
+        mention_popup,
         settings_cache: SettingsViewCache::default(),
         settings_scroll_px: 0,
         settings_max_scroll_px: std::cell::Cell::new(0),
@@ -5027,6 +5715,9 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         presentation: clipvaz_protocol::WirePresentationState::default(),
         ws_pill_rect: std::cell::Cell::new(None),
         ffmpeg_available: None,
+        ffmpeg_installing: false,
+        ffmpeg_install_pct: 0,
+        ffmpeg_install_verifying: false,
         color_compare_swapped: false,
         color_edit_clip_id: None,
         color_edit_rgb: None,
@@ -5204,6 +5895,70 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             continue;
         }
         if msg.message == WM_KEYDOWN
+            && (!preview_edit_hwnd.is_null()
+                && (msg.hwnd == preview_edit_hwnd
+                    || (!preview_find_hwnd.is_null() && msg.hwnd == preview_find_hwnd)
+                    || (!preview_replace_hwnd.is_null() && msg.hwnd == preview_replace_hwnd)))
+        {
+            let is_repeat = (msg.lParam & (1 << 30)) != 0;
+            let vk = msg.wParam as u16;
+            let ctrl_down = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+            let shift_down = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+            let in_find = !preview_find_hwnd.is_null() && msg.hwnd == preview_find_hwnd;
+            let in_replace = !preview_replace_hwnd.is_null() && msg.hwnd == preview_replace_hwnd;
+            // Ctrl+F (Find) / Ctrl+H (Find & Replace) inside Preview Panel
+            if ctrl_down && (vk == 0x46 || vk == 0x48) && !is_repeat {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+                if !ptr.is_null()
+                    && let Ok(mut c) = unsafe { &*ptr }.try_borrow_mut()
+                {
+                    c.open_inline_find(vk == 0x48);
+                }
+                continue;
+            }
+            if in_find || in_replace {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+                if vk == VK_ESCAPE && !is_repeat {
+                    if !ptr.is_null()
+                        && let Ok(mut c) = unsafe { &*ptr }.try_borrow_mut()
+                    {
+                        c.close_inline_find(true);
+                    }
+                    continue;
+                }
+                if vk == VK_TAB && !is_repeat {
+                    if !ptr.is_null()
+                        && let Ok(c) = unsafe { &*ptr }.try_borrow()
+                        && c.inline_find.show_replace
+                    {
+                        let target = if in_find {
+                            c.preview_replace_hwnd
+                        } else {
+                            c.preview_find_hwnd
+                        };
+                        if !target.is_null() {
+                            unsafe { SetFocus(target) };
+                        }
+                    }
+                    continue;
+                }
+                if (vk == VK_RETURN || vk == 0x72/* VK_F3 */) && !is_repeat {
+                    if !ptr.is_null()
+                        && let Ok(mut c) = unsafe { &*ptr }.try_borrow_mut()
+                    {
+                        if in_replace && vk == VK_RETURN && !shift_down {
+                            c.apply_inline_replace_one();
+                        } else {
+                            c.step_inline_find(if shift_down { -1 } else { 1 });
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if msg.message == WM_KEYDOWN
             && !preview_edit_hwnd.is_null()
             && msg.hwnd == preview_edit_hwnd
         {
@@ -5314,6 +6069,30 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
                 unsafe { SendMessageW(hwnd, WM_KEYDOWN, usize::from(mapped), 0) };
                 continue;
             }
+            // Alt+C / Alt+R: toggle Match Case / Regex while inline Find & Replace is active.
+            if (vk == 0x43 || vk == 0x52)
+                && ((!preview_find_hwnd.is_null() && msg.hwnd == preview_find_hwnd)
+                    || (!preview_replace_hwnd.is_null() && msg.hwnd == preview_replace_hwnd)
+                    || (!preview_edit_hwnd.is_null() && msg.hwnd == preview_edit_hwnd))
+            {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+                if !ptr.is_null()
+                    && let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
+                    && ctx.inline_find.open
+                {
+                    if vk == 0x43 {
+                        ctx.inline_find.case_sensitive = !ctx.inline_find.case_sensitive;
+                    } else {
+                        ctx.inline_find.use_regex = !ctx.inline_find.use_regex;
+                    }
+                    ctx.recompute_inline_find(true);
+                    if !ctx.preview_hwnd.is_null() {
+                        unsafe { InvalidateRect(ctx.preview_hwnd, null_mut(), 0) };
+                    }
+                    continue;
+                }
+            }
             // Alt+W: cycle active Workspace context profile (when >1 workspace exists)
             if vk == 0x57 {
                 let ptr =
@@ -5335,6 +6114,50 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             let is_repeat = (msg.lParam & (1 << 30)) != 0;
             let vk = msg.wParam as u16;
             let ctrl_down = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+            // Navigate / accept / dismiss the floating `@mention` popup inside TemplateEditor body.
+            if !subview_body_hwnd.is_null() && msg.hwnd == subview_body_hwnd {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+                if !ptr.is_null() {
+                    let mention_open = unsafe { &*ptr }
+                        .try_borrow()
+                        .ok()
+                        .is_some_and(|c| c.mention_popup.as_ref().is_some_and(|m| m.is_visible()));
+                    if mention_open {
+                        match vk {
+                            VK_UP | VK_DOWN => {
+                                if let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
+                                    && let Some(ref mut mp) = ctx.mention_popup
+                                {
+                                    mp.move_selection(if vk == VK_UP { -1 } else { 1 });
+                                }
+                                continue;
+                            }
+                            VK_RETURN | VK_TAB if !is_repeat && !ctrl_down => {
+                                if let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut() {
+                                    let sel = ctx
+                                        .mention_popup
+                                        .as_ref()
+                                        .and_then(|mp| mp.selected_token());
+                                    if let Some((s, e, tok)) = sel {
+                                        ctx.apply_mention_token(s, e, &tok);
+                                    }
+                                }
+                                continue;
+                            }
+                            VK_ESCAPE if !is_repeat => {
+                                if let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
+                                    && let Some(ref mut mp) = ctx.mention_popup
+                                {
+                                    mp.hide();
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if vk == VK_ESCAPE && !is_repeat {
                 let ptr =
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
@@ -5488,6 +6311,22 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         {
             unsafe { InvalidateRect(hwnd, null_mut(), 0) };
         }
+        if !subview_body_hwnd.is_null()
+            && msg.hwnd == subview_body_hwnd
+            && matches!(msg.message, WM_KEYUP | WM_LBUTTONUP | WM_LBUTTONDBLCLK)
+        {
+            let ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowCtx>;
+            if !ptr.is_null()
+                && let Ok(mut ctx) = unsafe { &*ptr }.try_borrow_mut()
+                && matches!(
+                    ctx.view_stack.current(),
+                    crate::view_router::Route::TemplateEditor(_)
+                )
+            {
+                ctx.sync_template_mention_popup();
+            }
+        }
         if !preview_edit_hwnd.is_null()
             && msg.hwnd == preview_edit_hwnd
             && matches!(
@@ -5592,6 +6431,14 @@ unsafe extern "system" fn popup_wnd_proc(
                 let sec_top = ctx.dip(SECTION_TOP_DIP);
                 let list_top = ctx.dip(LIST_TOP_DIP);
                 let footer_top = (h - ctx.dip(FOOTER_HEIGHT_DIP)).max(list_top);
+                // Keep footer workspace / Clean Mode pill clickable instead of swallowing it as HTCAPTION drag.
+                if ctx
+                    .ws_pill_rect
+                    .get()
+                    .is_some_and(|r| rect_contains(r, lx, ly))
+                {
+                    return HTCLIENT as LRESULT;
+                }
                 let tabs =
                     TabBarRects::compute(w, m, sec_top, ctx.current_effective_category(), |v| {
                         ctx.dip(v)
@@ -5685,8 +6532,15 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        0x0003 /* WM_MOVE */ => {
+            if let Ok(ctx) = cell.try_borrow() {
+                ctx.reposition_subview_hosts();
+            }
+            0
+        }
         WM_SIZE => {
             if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.clamp_category_scroll(None);
                 ctx.clamp_scroll();
                 if !ctx.view_stack.is_main_list() || ctx.view_stack.has_overlay() {
                     ctx.sync_subview_controls();
@@ -5718,6 +6572,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                 }
                 ctx.clamp_scroll();
+                if !ctx.view_stack.is_main_list() || ctx.view_stack.has_overlay() {
+                    ctx.sync_subview_controls();
+                }
                 ctx.invalidate();
             }
             0
@@ -6155,10 +7012,96 @@ unsafe extern "system" fn popup_wnd_proc(
                         }
                     }
                 }
+            } else if wparam == FFMPEG_ADDON_POLL_TIMER_ID {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    let poll = ctx
+                        .client
+                        .as_mut()
+                        .and_then(|c| c.poll_ffmpeg_addon_install().ok());
+                    match poll {
+                        Some(st)
+                            if matches!(
+                                st.phase,
+                                clipvaz_protocol::AddonInstallPhase::Downloading
+                                    | clipvaz_protocol::AddonInstallPhase::Verifying
+                            ) =>
+                        {
+                            ctx.ffmpeg_installing = true;
+                            ctx.ffmpeg_install_verifying =
+                                st.phase == clipvaz_protocol::AddonInstallPhase::Verifying;
+                            let total = st.total_bytes.max(1);
+                            let pct = ((st.downloaded_bytes.saturating_mul(100)) / total).min(100);
+                            ctx.ffmpeg_install_pct = pct as u8;
+                            ctx.invalidate();
+                            if !ctx.preview_hwnd.is_null() {
+                                unsafe { InvalidateRect(ctx.preview_hwnd, null_mut(), 0) };
+                            }
+                        }
+                        Some(st) => {
+                            unsafe { KillTimer(hwnd, FFMPEG_ADDON_POLL_TIMER_ID) };
+                            ctx.ffmpeg_installing = false;
+                            ctx.ffmpeg_install_verifying = false;
+                            ctx.ffmpeg_install_pct = 0;
+                            match st.phase {
+                                clipvaz_protocol::AddonInstallPhase::Completed => {
+                                    ctx.ffmpeg_available = Some(true);
+                                    if let Ok((avail, managed, bytes)) = ctx
+                                        .client
+                                        .as_mut()
+                                        .ok_or(())
+                                        .and_then(|c| c.probe_ffmpeg_tier3().map_err(|_| ()))
+                                    {
+                                        ctx.ffmpeg_available = Some(avail);
+                                        ctx.settings_cache.ffmpeg_managed_installed = managed;
+                                        ctx.settings_cache.ffmpeg_disk_bytes = bytes;
+                                    }
+                                    ctx.state.notice =
+                                        Some("FFmpeg ready — media conversions unlocked".to_owned());
+                                }
+                                clipvaz_protocol::AddonInstallPhase::Cancelled => {
+                                    ctx.state.notice =
+                                        Some("FFmpeg download cancelled".to_owned());
+                                }
+                                clipvaz_protocol::AddonInstallPhase::Failed
+                                    if st.error_code
+                                        == Some(clipvaz_protocol::WireErrorCode::InvalidInput) =>
+                                {
+                                    ctx.state.notice = Some(
+                                        "Not enough free disk space for FFmpeg (~320 MB required)"
+                                            .to_owned(),
+                                    );
+                                }
+                                _ => {
+                                    ctx.state.notice = Some(
+                                        "FFmpeg download failed — check connection".to_owned(),
+                                    );
+                                }
+                            }
+                            ctx.invalidate();
+                            if !ctx.preview_hwnd.is_null() {
+                                unsafe { InvalidateRect(ctx.preview_hwnd, null_mut(), 0) };
+                            }
+                        }
+                        None => {
+                            unsafe { KillTimer(hwnd, FFMPEG_ADDON_POLL_TIMER_ID) };
+                            ctx.ffmpeg_installing = false;
+                            ctx.ffmpeg_install_verifying = false;
+                            ctx.ffmpeg_install_pct = 0;
+                            ctx.invalidate();
+                            if !ctx.preview_hwnd.is_null() {
+                                unsafe { InvalidateRect(ctx.preview_hwnd, null_mut(), 0) };
+                            }
+                        }
+                    }
+                }
             } else if wparam == PLACEHOLDER_CYCLE_TIMER_ID {
                 if let Ok(mut ctx) = cell.try_borrow_mut()
                     && ctx.state.query.is_empty()
                     && ctx.autocomplete.is_none()
+                    && !ctx.edit_hwnd.is_null()
+                    && unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                    } == ctx.edit_hwnd
                 {
                     ctx.placeholder_anim.advance();
                     unsafe {
@@ -6528,6 +7471,18 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             0
         }
+        crate::popup_chrome::WM_APP_MENTION_PICK => {
+            if let Ok(mut ctx) = cell.try_borrow_mut() {
+                let picked = ctx
+                    .mention_popup
+                    .as_ref()
+                    .and_then(|mp| mp.item_at(wparam));
+                if let Some((start_u16, end_u16, tok)) = picked {
+                    ctx.apply_mention_token(start_u16, end_u16, &tok);
+                }
+            }
+            0
+        }
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 let other = lparam as HWND;
@@ -6536,17 +7491,15 @@ unsafe extern "system" fn popup_wnd_proc(
                         c.view_stack.current(),
                         crate::view_router::Route::QrView(q) if q.is_lan_share
                     );
+                    let is_owned = is_owned_preview(other, c.preview_hwnd, c.preview_edit_hwnd)
+                        || c.is_owned_subview_window(other);
                     if !should_close_on_blur(
                         c.in_menu,
-                        is_owned_preview(other, c.preview_hwnd, c.preview_edit_hwnd),
+                        is_owned,
                         c.state.mini_mode,
                         active_lan_share,
                     ) {
-                        if c.state.mini_mode
-                            && !c.in_menu
-                            && !is_owned_preview(other, c.preview_hwnd, c.preview_edit_hwnd)
-                            && !other.is_null()
-                        {
+                        if c.state.mini_mode && !c.in_menu && !is_owned && !other.is_null() {
                             // In Always-on-Top Mini Mode (FR-14), stay visible on blur and track external target.
                             let mut pid = 0u32;
                             unsafe { GetWindowThreadProcessId(other, &mut pid) };
@@ -6576,6 +7529,23 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_COMMAND => {
             let control_id = (wparam & 0xFFFF) as isize;
             let notify = ((wparam >> 16) & 0xFFFF) as u16;
+            if (control_id == EDIT_ID
+                || control_id == SUBVIEW_TITLE_ID
+                || control_id == SUBVIEW_BODY_ID)
+                && (notify == 0x0100 || notify == 0x0200)
+            {
+                // EN_SETFOCUS / EN_KILLFOCUS: immediately update placeholder / accent focus border.
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    if control_id == SUBVIEW_BODY_ID
+                        && notify == 0x0200
+                        && let Some(ref mut mp) = ctx.mention_popup
+                    {
+                        mp.hide();
+                    }
+                    ctx.invalidate();
+                }
+                return 0;
+            }
             if control_id == EDIT_ID && notify == EN_CHANGE {
                 if unsafe { IsWindowVisible(hwnd) } == 0 {
                     return 0;
@@ -6650,18 +7620,6 @@ unsafe extern "system" fn popup_wnd_proc(
                         }
                     };
                     ctx.invalidate();
-                } else if let crate::view_router::Route::FindReplace(fr) =
-                    ctx.view_stack.current_mut()
-                {
-                    fr.find = val;
-                    fr.error = if fr.use_regex && !fr.find.is_empty() {
-                        clipvaz_core::mini_tools::find_and_replace("", &fr.find, "", true)
-                            .err()
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    };
-                    ctx.invalidate();
                 }
             } else if control_id == SUBVIEW_BODY_ID
                 && notify == EN_CHANGE
@@ -6698,6 +7656,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         fg,
                         accent,
                     );
+                    ctx.sync_template_mention_popup();
                     ctx.invalidate();
                 } else if let crate::view_router::Route::OcrView(ocr) = ctx.view_stack.current_mut()
                 {
@@ -6811,7 +7770,10 @@ unsafe extern "system" fn popup_wnd_proc(
                             if ctx.handle_subview_escape() {
                                 return 0;
                             }
-                            if ctx.ocr_overlay.take().is_some() || ctx.redact_mode {
+                            if ctx.ocr_overlay.take().is_some()
+                                || ctx.trim_preview.take().is_some()
+                                || ctx.redact_mode
+                            {
                                 ctx.redact_mode = false;
                                 ctx.redact_dragging = false;
                                 if !ctx.preview_hwnd.is_null() {
@@ -7375,13 +8337,74 @@ unsafe extern "system" fn popup_wnd_proc(
             ctx.invalidate();
             0
         }
+        // Horizontal wheel / trackpad 2-finger swipe pans overflowing category filter pills.
+        0x020E /* WM_MOUSEHWHEEL */ => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut ctx = cell.borrow_mut();
+            if ctx.is_category_bar_visible() {
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(ctx.hwnd, &mut pt) };
+                let bar_top = ctx.dip(LIST_TOP_DIP) - ctx.dip(2);
+                let list_top = ctx.effective_list_top_px();
+                if pt.y >= bar_top && pt.y < list_top {
+                    let mut rc = RECT::default();
+                    unsafe { GetClientRect(ctx.hwnd, &mut rc) };
+                    let cat = CategoryBarLayout::compute(
+                        CategoryBarParams {
+                            width: rc.right,
+                            margin: ctx.dip(MARGIN_DIP),
+                            top: bar_top,
+                            counts: ctx.state.category_counts,
+                            active_filter: ctx.current_effective_category(),
+                            is_id: ctx.state.is_id(),
+                            scroll_x: ctx.category_scroll_px,
+                        },
+                        |v| ctx.dip(v),
+                    );
+                    let step = ((delta / 120.0) * ctx.dip(64) as f32) as i32;
+                    ctx.category_scroll_px = (cat.scroll_x + step).clamp(0, cat.max_scroll_px);
+                    ctx.invalidate();
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut ctx = cell.borrow_mut();
             ctx.drag_origin = None;
             ctx.search_drag_origin = None;
+            ctx.cat_drag_origin = None;
             ctx.drag_consumed_click = false;
+            if ctx.is_category_bar_visible() {
+                let tab_bottom = ctx.dip(LIST_TOP_DIP);
+                if y >= tab_bottom && y < tab_bottom + ctx.dip(CATEGORY_BAR_HEIGHT_DIP) {
+                    let mut rc = RECT::default();
+                    unsafe { GetClientRect(ctx.hwnd, &mut rc) };
+                    let cat = CategoryBarLayout::compute(
+                        CategoryBarParams {
+                            width: rc.right,
+                            margin: ctx.dip(MARGIN_DIP),
+                            top: tab_bottom - ctx.dip(2),
+                            counts: ctx.state.category_counts,
+                            active_filter: ctx.current_effective_category(),
+                            is_id: ctx.state.is_id(),
+                            scroll_x: ctx.category_scroll_px,
+                        },
+                        |v| ctx.dip(v),
+                    );
+                    let on_nav = rect_contains(cat.clear_rect, x, y)
+                        || cat.scroll_left_rect.is_some_and(|r| rect_contains(r, x, y))
+                        || cat.scroll_right_rect.is_some_and(|r| rect_contains(r, x, y));
+                    if !on_nav && cat.max_scroll_px > 0 && rect_contains(cat.chips_clip, x, y) {
+                        ctx.cat_drag_origin = Some((x, ctx.category_scroll_px));
+                    }
+                    return 0;
+                }
+            }
             if ctx.state.mini_mode && y < ctx.dip(SEARCH_BAR_HEIGHT_DIP) {
                 let hdr = ctx.header_buttons_rects();
                 if x < hdr.mini_mode.left {
@@ -7427,6 +8450,32 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let (start_drag_id, start_window_drag) = {
                 let mut ctx = cell.borrow_mut();
+                if let Some((dx, start_scroll)) = ctx.cat_drag_origin {
+                    let delta_x = x - dx;
+                    if ctx.drag_consumed_click || delta_x.abs() >= 5 {
+                        ctx.drag_consumed_click = true;
+                        let mut rc = RECT::default();
+                        unsafe { GetClientRect(ctx.hwnd, &mut rc) };
+                        let cat = CategoryBarLayout::compute(
+                            CategoryBarParams {
+                                width: rc.right,
+                                margin: ctx.dip(MARGIN_DIP),
+                                top: ctx.dip(LIST_TOP_DIP) - ctx.dip(2),
+                                counts: ctx.state.category_counts,
+                                active_filter: ctx.current_effective_category(),
+                                is_id: ctx.state.is_id(),
+                                scroll_x: start_scroll,
+                            },
+                            |v| ctx.dip(v),
+                        );
+                        let next = (start_scroll - delta_x).clamp(0, cat.max_scroll_px);
+                        if next != ctx.category_scroll_px {
+                            ctx.category_scroll_px = next;
+                            ctx.invalidate();
+                        }
+                    }
+                    return 0;
+                }
                 if let Some((dx, dy)) = ctx.search_drag_origin
                     && ((x - dx).abs() >= 6 || (y - dy).abs() >= 6)
                 {
@@ -7632,6 +8681,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let mut ctx = cell.borrow_mut();
                 ctx.drag_origin = None;
                 ctx.search_drag_origin = None;
+                ctx.cat_drag_origin = None;
                 if ctx.drag_consumed_click {
                     ctx.drag_consumed_click = false;
                     return 0;
@@ -7873,15 +8923,15 @@ unsafe extern "system" fn popup_wnd_proc(
                         |v| ctx.dip(v),
                     );
                     if let Some(sess_id) = ctx.state.active_session.as_ref().map(|s| s.id) {
-                        let ren_rc = RECT {
-                            left: rc.right - m - ctx.dip(68),
-                            top: sec_top,
-                            right: rc.right - m,
-                            bottom: sec_top + ctx.dip(22),
-                        };
+                        let ren_rc = crate::popup_layout::session_rename_rect(
+                            rc.right,
+                            m,
+                            sec_top,
+                            |v| ctx.dip(v),
+                        );
                         if rect_contains(ren_rc, x, y) {
                             ctx.begin_rename_session(sess_id);
-                        } else if x < m + ctx.dip(140) {
+                        } else if x < (ren_rc.left - ctx.dip(6)).min(m + ctx.dip(140)) {
                             ctx.switch_tab(ActiveTab::Sessions);
                         }
                     } else if tabs
@@ -7940,6 +8990,14 @@ unsafe extern "system" fn popup_wnd_proc(
                             ctx.clamp_scroll();
                             ctx.invalidate();
                         }
+                    } else if cat.scroll_left_rect.is_some_and(|r| rect_contains(r, x, y)) {
+                        ctx.category_scroll_px =
+                            (cat.scroll_x - ctx.dip(110)).clamp(0, cat.max_scroll_px);
+                        ctx.invalidate();
+                    } else if cat.scroll_right_rect.is_some_and(|r| rect_contains(r, x, y)) {
+                        ctx.category_scroll_px =
+                            (cat.scroll_x + ctx.dip(110)).clamp(0, cat.max_scroll_px);
+                        ctx.invalidate();
                     } else if rect_contains(cat.chips_clip, x, y)
                         && let Some(hit_chip) =
                             cat.chips.iter().find(|c| rect_contains(c.rect, x, y))
@@ -8590,7 +9648,7 @@ fn execute_screen_tool_reentrant_safe(
 }
 
 fn kill_all_popup_timers(hwnd: HWND) {
-    const ALL_TIMERS: [usize; 25] = [
+    const ALL_TIMERS: [usize; 26] = [
         CARET_TIMER_ID,
         PREVIEW_LEAVE_TIMER_ID,
         PREVIEW_ANIM_TIMER_ID,
@@ -8615,6 +9673,7 @@ fn kill_all_popup_timers(hwnd: HWND) {
         IDLE_TRIM_TIMER_ID,
         IDLE_EXIT_TIMER_ID,
         OCR_ADDON_POLL_TIMER_ID,
+        FFMPEG_ADDON_POLL_TIMER_ID,
         LAN_SHARE_POLL_TIMER_ID,
     ];
     for id in ALL_TIMERS {
@@ -8826,6 +9885,7 @@ mod timer_tests {
             ("IDLE_TRIM_TIMER_ID", IDLE_TRIM_TIMER_ID),
             ("IDLE_EXIT_TIMER_ID", IDLE_EXIT_TIMER_ID),
             ("OCR_ADDON_POLL_TIMER_ID", OCR_ADDON_POLL_TIMER_ID),
+            ("FFMPEG_ADDON_POLL_TIMER_ID", FFMPEG_ADDON_POLL_TIMER_ID),
             ("LAN_SHARE_POLL_TIMER_ID", LAN_SHARE_POLL_TIMER_ID),
             ("DELAYED_REFRESH_TIMER_ID", DELAYED_REFRESH_TIMER_ID),
         ];

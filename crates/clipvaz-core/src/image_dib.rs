@@ -516,14 +516,14 @@ fn read_i32_le(bytes: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
-/// Auto-trims solid-color or transparent outer margins around a BGRA8 image (`tolerance` per channel).
-/// Returns `None` if no margin can be trimmed or the image is empty/uniform.
-pub fn auto_trim_bgra_margin(
+/// Computes trimmable `(left, top, new_w, new_h)` for solid-color or transparent outer margins
+/// without allocating a cropped buffer. Returns `None` if no edge can be trimmed or the image is uniform.
+pub fn auto_trim_bounds(
     bgra: &[u8],
     width: u32,
     height: u32,
     tolerance: u8,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<(usize, usize, usize, usize)> {
     let w = width as usize;
     let h = height as usize;
     if w < 2 || h < 2 || bgra.len() < w * h * 4 {
@@ -560,8 +560,19 @@ pub fn auto_trim_bgra_margin(
     if top == 0 && bottom == h - 1 && left == 0 && right == w - 1 {
         return None;
     }
-    let nw = right - left + 1;
-    let nh = bottom - top + 1;
+    Some((left, top, right - left + 1, bottom - top + 1))
+}
+
+/// Auto-trims solid-color or transparent outer margins around a BGRA8 image (`tolerance` per channel).
+/// Returns `None` if no margin can be trimmed or the image is empty/uniform.
+pub fn auto_trim_bgra_margin(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    tolerance: u8,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let w = width as usize;
+    let (left, top, nw, nh) = auto_trim_bounds(bgra, width, height, tolerance)?;
     let mut out = vec![0u8; nw * nh * 4];
     for y in 0..nh {
         let src_start = ((top + y) * w + left) * 4;
@@ -756,9 +767,17 @@ mod tests {
                 img[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
             }
         }
+        assert_eq!(auto_trim_bounds(&img, 6, 6, 4), Some((2, 2, 2, 2)));
         let (tw, th, trimmed) = auto_trim_bgra_margin(&img, 6, 6, 4).expect("should trim");
         assert_eq!((tw, th), (2, 2));
         assert_eq!(trimmed.len(), 2 * 2 * 4);
+        // Opaque image with varied outer edge has nothing to trim.
+        let mut varied = vec![0u8; 3 * 3 * 4];
+        for (idx, px) in varied.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = (idx as u8).saturating_mul(40);
+            *px = [v, v.wrapping_add(80), v.wrapping_add(160), 255];
+        }
+        assert_eq!(auto_trim_bounds(&varied, 3, 3, 8), None);
 
         let a = (2u32, 2u32, vec![10u8; 2 * 2 * 4]);
         let b = (3u32, 2u32, vec![20u8; 3 * 2 * 4]);

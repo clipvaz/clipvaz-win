@@ -9,9 +9,9 @@ use clipvaz_protocol::{Reply, ReplyEnvelope, WireConvertKind, WireErrorCode};
 use crate::admission::ReplayTracker;
 use crate::convert::StartConvertParams;
 use crate::ipc::{
-    AdmitSpec, DaemonState, OP_TAG_CANCEL_CONVERT_JOB, OP_TAG_SAVE_CONVERT_NEXT,
-    OP_TAG_START_CONVERT_JOB, mutation_fingerprint, mutation_fingerprint_bytes,
-    run_admitted_fallible,
+    AdmitSpec, DaemonState, OP_TAG_CANCEL_CONVERT_JOB, OP_TAG_REMOVE_FFMPEG_ADDON,
+    OP_TAG_SAVE_CONVERT_NEXT, OP_TAG_START_CONVERT_JOB, mutation_fingerprint,
+    mutation_fingerprint_bytes, run_admitted_fallible,
 };
 
 pub(crate) struct StartConvertArgs<'a> {
@@ -235,11 +235,62 @@ pub(crate) fn handle_probe_ffmpeg(
     nonce: u64,
 ) -> ReplyEnvelope {
     let available = crate::convert::probe_ffmpeg_lazy().is_some();
+    let managed_installed = crate::ffmpeg_addon::is_ffmpeg_addon_installed();
+    let disk_bytes = crate::ffmpeg_addon::ffmpeg_addon_disk_bytes();
     reply_with(
         nonce,
         state.current_revision(),
-        Reply::FfmpegAvailability { available },
+        Reply::FfmpegAvailability {
+            available,
+            managed_installed,
+            disk_bytes,
+        },
     )
+}
+
+pub(crate) fn handle_remove_ffmpeg_addon(
+    sequence: u64,
+    tracker: &mut ReplayTracker,
+    state: &DaemonState,
+    reply_with: impl Fn(u64, u64, Reply) -> ReplyEnvelope,
+    nonce: u64,
+) -> ReplyEnvelope {
+    let error =
+        |code: WireErrorCode| reply_with(nonce, state.current_revision(), Reply::Error { code });
+    let fp = mutation_fingerprint(OP_TAG_REMOVE_FFMPEG_ADDON, 0, 0);
+    let read_status = || {
+        Ok((
+            crate::convert::probe_ffmpeg_lazy().is_some(),
+            crate::ffmpeg_addon::is_ffmpeg_addon_installed(),
+            crate::ffmpeg_addon::ffmpeg_addon_disk_bytes(),
+        ))
+    };
+    match run_admitted_fallible(
+        AdmitSpec {
+            sequence,
+            op_tag: OP_TAG_REMOVE_FFMPEG_ADDON,
+            fingerprint: fp,
+            advance_rev: false,
+        },
+        tracker,
+        state,
+        |_rev, _op| read_status(),
+        |_op| {
+            crate::ffmpeg_addon::remove_ffmpeg_addon().map_err(|_| WireErrorCode::Unavailable)?;
+            read_status()
+        },
+    ) {
+        Ok((rev, (available, managed_installed, disk_bytes))) => reply_with(
+            nonce,
+            rev,
+            Reply::FfmpegAvailability {
+                available,
+                managed_installed,
+                disk_bytes,
+            },
+        ),
+        Err(code) => error(code),
+    }
 }
 
 #[cfg(test)]

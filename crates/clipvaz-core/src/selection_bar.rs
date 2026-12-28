@@ -1,7 +1,8 @@
 //! Pure, anti-clutter resolver for the Floating Mini Selection Action Bar.
-//! Enforces a strict budget of at most 4 compact buttons:
-//! - 2 core actions (`Copy`, `Pin`) + up to 2 highest-relevance contextual actions
-//! - Sensitive Data Guard: sensitive selections ONLY allow `Copy` + `Mask` (never `QR`, `Translate`, or `Pin`).
+//! Single source of truth for active text-selection actions (no duplicate footer buttons):
+//! - Primary CTA: `Enter to paste` (`Paste`) first for instant one-click or Enter-key pasting.
+//! - Core actions: `Copy`, `Save`, plus up to 2 highest-relevance contextual actions (`<= 5` total).
+//! - Sensitive Data Guard: sensitive selections ONLY allow `Copy` + `Mask` (never `Paste`, `QR`, `Translate`, or `Save`).
 
 use crate::qr_encode::MAX_QR_INPUT_BYTES;
 use crate::rich_preview::evaluate_math_preview;
@@ -11,10 +12,11 @@ use crate::smart_chips::phone_to_whatsapp_url;
 use crate::smart_content::{SmartKind, detect_smart_kind};
 
 /// Maximum buttons ever shown in the floating selection bar (anti-clutter hard budget).
-pub const MAX_SELECTION_BAR_ACTIONS: usize = 4;
+pub const MAX_SELECTION_BAR_ACTIONS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionActionId {
+    Paste,
     Copy,
     PinSnippet,
     MaskCopy,
@@ -36,7 +38,7 @@ pub struct SelectionAction {
     pub is_accent: bool,
 }
 
-/// Resolves up to `MAX_SELECTION_BAR_ACTIONS` (4) contextual actions for an active text selection.
+/// Resolves up to `MAX_SELECTION_BAR_ACTIONS` (5) actions for an active text selection.
 /// Returns empty when `selected_text` is empty or whitespace-only.
 pub fn resolve_selection_actions(
     selected_text: &str,
@@ -67,6 +69,12 @@ pub fn resolve_selection_actions(
 
     let mut out = Vec::with_capacity(MAX_SELECTION_BAR_ACTIONS);
     out.push(SelectionAction {
+        id: SelectionActionId::Paste,
+        icon: "\u{E77F}",
+        label: "Enter to paste".to_owned(),
+        is_accent: true,
+    });
+    out.push(SelectionAction {
         id: SelectionActionId::Copy,
         icon: "\u{E8C8}",
         label: "Copy".to_owned(),
@@ -81,13 +89,13 @@ pub fn resolve_selection_actions(
 
     let can_qr = trimmed.len() <= MAX_QR_INPUT_BYTES;
 
-    // Contextual priority (strictly max 2 extra actions -> total <= 4).
+    // Contextual priority (strictly max 2 extra actions -> total <= 5).
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         out.push(SelectionAction {
             id: SelectionActionId::OpenUrl,
             icon: "\u{E8A7}",
             label: "Open".to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
         if can_qr {
             out.push(SelectionAction {
@@ -102,7 +110,7 @@ pub fn resolve_selection_actions(
             id: SelectionActionId::OpenWhatsApp,
             icon: "\u{E717}",
             label: "WA".to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
         if can_qr {
             out.push(SelectionAction {
@@ -118,7 +126,7 @@ pub fn resolve_selection_actions(
             id: SelectionActionId::PasteComputed(clean),
             icon: "\u{E8EF}",
             label: ans,
-            is_accent: true,
+            is_accent: false,
         });
     } else if let Some(bundle) = crate::unit_engine::resolve_standalone_conversion(
         trimmed,
@@ -129,7 +137,7 @@ pub fn resolve_selection_actions(
             id: SelectionActionId::PasteComputed(first.copy_value.clone()),
             icon: "\u{E8EF}",
             label: format!("= {}", first.display),
-            is_accent: true,
+            is_accent: false,
         });
     } else if let Some(SmartKind::HexColor(rgb)) = detect_smart_kind(trimmed) {
         let tw = nearest_tailwind_color(rgb);
@@ -137,28 +145,28 @@ pub fn resolve_selection_actions(
             id: SelectionActionId::PasteComputed(tw.to_owned()),
             icon: "\u{E790}",
             label: tw.to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
     } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Jwt)) {
         out.push(SelectionAction {
             id: SelectionActionId::DecodeJwt,
             icon: "\u{E8D7}",
             label: "Decode".to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
     } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Json)) {
         out.push(SelectionAction {
             id: SelectionActionId::FormatJson,
             icon: "\u{E943}",
             label: "Pretty".to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
     } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Base64)) {
         out.push(SelectionAction {
             id: SelectionActionId::DecodeBase64,
             icon: "\u{E8D2}",
             label: "Decode".to_owned(),
-            is_accent: true,
+            is_accent: false,
         });
     } else {
         out.push(SelectionAction {
@@ -198,16 +206,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_contextual_actions_within_4_button_budget() {
+    fn resolves_contextual_actions_within_5_button_budget() {
         assert!(resolve_selection_actions("   ", false).is_empty());
 
         let url = resolve_selection_actions("https://clipvaz.dev/docs", false);
-        assert_eq!(url.len(), 4);
+        assert_eq!(url.len(), 5);
+        assert_eq!(url[0].id, SelectionActionId::Paste);
+        assert_eq!(url[0].label, "Enter to paste");
+        assert!(url[0].is_accent);
         assert!(url.iter().any(|a| a.id == SelectionActionId::OpenUrl));
         assert!(url.iter().any(|a| a.id == SelectionActionId::ShowQr));
 
         let phone = resolve_selection_actions("081234567890", false);
-        assert_eq!(phone.len(), 4);
+        assert_eq!(phone.len(), 5);
+        assert_eq!(phone[0].id, SelectionActionId::Paste);
         assert!(
             phone
                 .iter()
@@ -215,30 +227,33 @@ mod tests {
         );
 
         let math = resolve_selection_actions("145000 * 1.11", false);
-        assert!(math.len() <= 4);
+        assert!(math.len() <= 5);
+        assert_eq!(math[0].id, SelectionActionId::Paste);
         assert!(
             math.iter()
                 .any(|a| a.id == SelectionActionId::PasteComputed("160950".to_owned()))
         );
 
         let color = resolve_selection_actions("#10B981", false);
-        assert!(color.len() <= 4);
+        assert!(color.len() <= 5);
         assert!(color.iter().any(
             |a| matches!(a.id, SelectionActionId::PasteComputed(ref s) if s.contains("emerald"))
         ));
 
         let plain = resolve_selection_actions("Hello world from Clipvaz", false);
-        assert_eq!(plain.len(), 4);
+        assert_eq!(plain.len(), 5);
+        assert_eq!(plain[0].id, SelectionActionId::Paste);
         assert!(plain.iter().any(|a| a.id == SelectionActionId::Translate));
         assert!(plain.iter().any(|a| a.id == SelectionActionId::ShowQr));
     }
 
     #[test]
-    fn sensitive_selection_blocks_qr_translate_and_save() {
+    fn sensitive_selection_blocks_paste_qr_translate_and_save() {
         let sens = resolve_selection_actions("https://example.com", true);
         assert_eq!(sens.len(), 2);
         assert!(sens.iter().any(|a| a.id == SelectionActionId::Copy));
         assert!(sens.iter().any(|a| a.id == SelectionActionId::MaskCopy));
+        assert!(!sens.iter().any(|a| a.id == SelectionActionId::Paste));
         assert!(!sens.iter().any(|a| a.id == SelectionActionId::ShowQr));
         assert!(!sens.iter().any(|a| a.id == SelectionActionId::Translate));
         assert!(!sens.iter().any(|a| a.id == SelectionActionId::PinSnippet));

@@ -123,6 +123,7 @@ pub(crate) const OP_TAG_LAN_SHARE_EXTEND: u16 = 66;
 pub(crate) const OP_TAG_LAN_COMMIT_ITEM: u16 = 67;
 pub(crate) const OP_TAG_LAN_COMMIT_ALL: u16 = 68;
 pub(crate) const OP_TAG_LAN_DISCARD_ITEM: u16 = 69;
+pub(crate) const OP_TAG_REMOVE_FFMPEG_ADDON: u16 = 70;
 const MAX_PASTE_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -2865,6 +2866,30 @@ fn process_request(
         Request::ProbeFfmpegTier3 => {
             crate::ipc_convert::handle_probe_ffmpeg(state, reply_with, nonce)
         }
+        Request::InstallFfmpegAddon => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::AddonInstallStatus {
+                status: crate::ffmpeg_addon::start_ffmpeg_addon_install(),
+            },
+        ),
+        Request::PollFfmpegAddonInstall => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::AddonInstallStatus {
+                status: crate::ffmpeg_addon::poll_ffmpeg_addon_install(),
+            },
+        ),
+        Request::CancelFfmpegAddonInstall => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::AddonInstallStatus {
+                status: crate::ffmpeg_addon::cancel_ffmpeg_addon_install(),
+            },
+        ),
+        Request::RemoveFfmpegAddon { sequence } => crate::ipc_convert::handle_remove_ffmpeg_addon(
+            *sequence, tracker, state, reply_with, nonce,
+        ),
         Request::ListWorkspaces => {
             crate::ipc_workspace::handle_list_workspaces(state, reply_with, nonce)
         }

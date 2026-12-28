@@ -253,6 +253,8 @@ pub struct Canvas {
     height: i32,
     clip_y_min: i32,
     clip_y_max: i32,
+    clip_x_min: i32,
+    clip_x_max: i32,
 }
 
 impl Canvas {
@@ -357,6 +359,8 @@ impl Canvas {
             height,
             clip_y_min: 0,
             clip_y_max: height,
+            clip_x_min: 0,
+            clip_x_max: width,
         })
     }
 
@@ -381,6 +385,8 @@ impl Canvas {
         }
         self.clip_y_min = 0;
         self.clip_y_max = self.height;
+        self.clip_x_min = 0;
+        self.clip_x_max = self.width;
     }
 
     /// Takes a reusable `Canvas` from `slot` (detached so `&mut WindowCtx` stays free during paint),
@@ -420,11 +426,23 @@ impl Canvas {
         self.clip_y_max = self.height;
     }
 
+    /// Restricts pixel output horizontally to `[left, right)` for smooth pill-strip scrolling.
+    pub fn set_clip_x(&mut self, left: i32, right: i32) {
+        self.clip_x_min = left.clamp(0, self.width);
+        self.clip_x_max = right.clamp(self.clip_x_min, self.width);
+    }
+
+    /// Restores full-canvas horizontal clipping.
+    pub fn clear_clip_x(&mut self) {
+        self.clip_x_min = 0;
+        self.clip_x_max = self.width;
+    }
+
     /// Draws an anti-aliased filled rounded rectangle with premultiplied `max_alpha` (`0..=255`).
     pub fn rounded_rect_alpha(&mut self, r: RECT, radius: i32, hex: u32, max_alpha: u32) {
-        let x0 = r.left.max(0);
+        let x0 = r.left.max(self.clip_x_min);
         let y0 = r.top.max(self.clip_y_min);
-        let x1 = r.right.min(self.width);
+        let x1 = r.right.min(self.clip_x_max);
         let y1 = r.bottom.min(self.clip_y_max);
         if x0 >= x1 || y0 >= y1 || max_alpha == 0 {
             return;
@@ -474,9 +492,9 @@ impl Canvas {
         border: u32,
         border_alpha: u32,
     ) {
-        let x0 = r.left.max(0);
+        let x0 = r.left.max(self.clip_x_min);
         let y0 = r.top.max(self.clip_y_min);
-        let x1 = r.right.min(self.width);
+        let x1 = r.right.min(self.clip_x_max);
         let y1 = r.bottom.min(self.clip_y_max);
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -616,73 +634,6 @@ impl Canvas {
         }
     }
 
-    /// Blits a premultiplied BGRA8 image edge-to-edge (`cover` / center-crop) into `r`
-    /// with anti-aliased rounded corners and zero aspect-ratio distortion.
-    pub fn blit_bgra_cover_rounded(
-        &mut self,
-        r: RECT,
-        radius: i32,
-        src_w: u32,
-        src_h: u32,
-        src_bgra: &[u8],
-    ) {
-        let box_w = r.right - r.left;
-        let box_h = r.bottom - r.top;
-        if box_w <= 0 || box_h <= 0 || src_w == 0 || src_h == 0 {
-            return;
-        }
-        let expected = (src_w as usize)
-            .saturating_mul(src_h as usize)
-            .saturating_mul(4);
-        if src_bgra.len() < expected {
-            return;
-        }
-        let x0 = r.left.max(0);
-        let y0 = r.top.max(self.clip_y_min);
-        let x1 = r.right.min(self.width);
-        let y1 = r.bottom.min(self.clip_y_max);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let (crop_x, crop_y, crop_w, crop_h) = cover_crop_source_rect(box_w, box_h, src_w, src_h);
-        let rad = radius.min(box_w / 2).min(box_h / 2).max(0);
-        for y in y0..y1 {
-            let dy = (rad - (y - r.top).min(r.bottom - 1 - y)).max(0);
-            let fy = crop_y + ((y - r.top) as f32 + 0.5) * crop_h / box_h as f32 - 0.5;
-            for x in x0..x1 {
-                let dx = (rad - (x - r.left).min(r.right - 1 - x)).max(0);
-                let cov = if dx == 0 || dy == 0 {
-                    255u32
-                } else {
-                    let dist = (dx as f32 - 0.5).hypot(dy as f32 - 0.5);
-                    ((rad as f32 + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u32
-                };
-                if cov == 0 {
-                    continue;
-                }
-                let fx = crop_x + ((x - r.left) as f32 + 0.5) * crop_w / box_w as f32 - 0.5;
-                let (sb, sg, sr, sa) = sample_bgra_bilinear(src_bgra, src_w, src_h, fx, fy);
-
-                let ptr = unsafe { self.pixels.add((y * self.width + x) as usize) };
-                if cov == 255 && sa == 255 {
-                    unsafe { *ptr = (255 << 24) | (sr << 16) | (sg << 8) | sb };
-                } else {
-                    let eff_a = (sa * cov + 127) / 255;
-                    let eff_r = (sr * cov + 127) / 255;
-                    let eff_g = (sg * cov + 127) / 255;
-                    let eff_b = (sb * cov + 127) / 255;
-                    let inv = 255 - eff_a;
-                    let dst = unsafe { *ptr };
-                    let out_a = eff_a + (((dst >> 24) & 0xff) * inv + 127) / 255;
-                    let out_r = eff_r + (((dst >> 16) & 0xff) * inv + 127) / 255;
-                    let out_g = eff_g + (((dst >> 8) & 0xff) * inv + 127) / 255;
-                    let out_b = eff_b + ((dst & 0xff) * inv + 127) / 255;
-                    unsafe { *ptr = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b };
-                }
-            }
-        }
-    }
-
     /// Draws an opaque rounded rectangle with a crisp 1px hairline border.
     pub fn rounded_bordered(&mut self, r: RECT, radius: i32, fill: u32, border: u32) {
         self.rounded_bordered_alpha(r, radius, fill, 255, border, 255);
@@ -760,9 +711,9 @@ impl Canvas {
     }
 
     fn draw_masked_text(&mut self, font: HFONT, hex: u32, mut rect: RECT, text: &str, flags: u32) {
-        let x0 = rect.left.max(0);
+        let x0 = rect.left.max(self.clip_x_min);
         let y0 = rect.top.max(self.clip_y_min);
-        let x1 = rect.right.min(self.width);
+        let x1 = rect.right.min(self.clip_x_max);
         let y1 = rect.bottom.min(self.clip_y_max);
         if x0 >= x1 || y0 >= y1 || text.is_empty() {
             return;
@@ -939,30 +890,6 @@ fn sample_bgra_bilinear(
     (b.min(255), g.min(255), r.min(255), a.min(255))
 }
 
-/// Computes the centered source crop `(x, y, w, h)` for aspect-preserving `cover` fill.
-pub fn cover_crop_source_rect(
-    box_w: i32,
-    box_h: i32,
-    src_w: u32,
-    src_h: u32,
-) -> (f32, f32, f32, f32) {
-    let bw = box_w.max(1) as f32;
-    let bh = box_h.max(1) as f32;
-    let sw = src_w.max(1) as f32;
-    let sh = src_h.max(1) as f32;
-    let box_aspect = bw / bh;
-    let src_aspect = sw / sh;
-    if src_aspect > box_aspect {
-        // Source is wider than box: crop left/right equally.
-        let crop_w = sh * box_aspect;
-        ((sw - crop_w) * 0.5, 0.0, crop_w, sh)
-    } else {
-        // Source is taller than box: crop top/bottom equally.
-        let crop_h = sw / box_aspect;
-        (0.0, (sh - crop_h) * 0.5, sw, crop_h)
-    }
-}
-
 /// Computes a centered aspect-ratio-preserving contain-fit `RECT` inside `r`.
 pub fn fit_rect_contain(r: RECT, src_w: u32, src_h: u32) -> RECT {
     let box_w = (r.right - r.left).max(1);
@@ -1036,18 +963,6 @@ mod tests {
         let l = fit_rect_contain(well, 1920, 1080);
         assert_eq!(l.bottom - l.top, 60);
         assert!((106..=108).contains(&(l.right - l.left)));
-    }
-
-    #[test]
-    fn cover_crop_source_rect_preserves_aspect_without_distortion() {
-        // Portrait 400x600 into wide 380x68 banner -> full width 400, centered height ~71.6
-        let (x, y, cw, ch) = cover_crop_source_rect(380, 68, 400, 600);
-        assert_eq!(x, 0.0);
-        assert_eq!(cw, 400.0);
-        assert!((ch - 71.58).abs() < 0.2);
-        assert!((y - (600.0 - ch) * 0.5).abs() < 0.1);
-        // Aspect ratio of cropped region matches banner aspect ratio.
-        assert!(((cw / ch) - (380.0 / 68.0)).abs() < 0.01);
     }
 
     #[test]

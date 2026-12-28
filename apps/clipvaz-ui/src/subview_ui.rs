@@ -1,5 +1,5 @@
 //! Single-Window In-Place Sub-View & Overlay Sheet renderer (`QrView`, `TemplateEditor`,
-//! `FindReplace`, `Settings`, `ConfirmSheet`, `TemplateVarsSheet`) rendered directly inside
+//! `Settings`, `ConfirmSheet`, `TemplateVarsSheet`) rendered directly inside
 //! the main `clipvaz-ui` popup window with zero separate OS modal windows.
 
 use windows_sys::Win32::Foundation::RECT;
@@ -20,13 +20,10 @@ pub(crate) enum SubViewHit {
     LanCommitItem(u64),
     LanCommitAll,
     LanDiscardItem(u64),
-    TemplateInsertVar(&'static str),
-    TemplateMentionInsert(i32, i32, &'static str),
+    TemplateOpenVarMenu,
     TemplateManageApps,
     TemplateSave,
     TemplateToggleGlobal,
-    FindToggleRegex,
-    FindApply,
     OcrTrimClean,
     OcrRevert,
     OcrSelectEngine,
@@ -74,6 +71,7 @@ pub(crate) enum SubViewHit {
     SettingsRestoreMenu,
     SettingsCycleTransLang,
     SettingsSelectOcrEngine,
+    SettingsFfmpegAddon,
     SettingsCycleImgDim,
     SettingsToggleHistorySort,
     SettingsCycleQuota,
@@ -173,7 +171,6 @@ pub(crate) fn paint_subview(
         Route::MainList => return hits,
         Route::QrView(s) => s.title.as_str(),
         Route::TemplateEditor(s) => s.header_title.as_str(),
-        Route::FindReplace(_) => "Find & Replace",
         Route::OcrView(_) => "Text from Image",
         Route::PickView(_) => "Color Picker",
         Route::SnipView(_) => "Screenshot Preview",
@@ -771,16 +768,32 @@ pub(crate) fn paint_subview(
                 },
                 "Title",
             );
-            // Sleek Fluent rounded container behind child EDIT `subview_title_hwnd`
+            // Sleek Fluent rounded container behind opaque `FieldHost` -> `subview_title_hwnd`
             let title_box = RECT {
                 left: m,
                 top: body_top + ctx.dip(17),
                 right: width - m,
                 bottom: body_top + ctx.dip(47),
             };
-            canvas.rounded_bordered_alpha(title_box, ctx.dip(7), field_bg, 255, field_border, 220);
+            let title_focused = !ctx.subview_title_hwnd.is_null()
+                && unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                        == ctx.subview_title_hwnd
+                };
+            canvas.rounded_bordered_alpha(
+                title_box,
+                ctx.dip(7),
+                field_bg,
+                255,
+                if title_focused {
+                    p.accent
+                } else {
+                    field_border
+                },
+                if title_focused { 220 } else { 190 },
+            );
 
-            let chip_y = body_top + ctx.dip(55);
+            let chip_y = body_top + ctx.dip(53);
             canvas.text(
                 ctx.fonts.label,
                 p.secondary,
@@ -788,117 +801,61 @@ pub(crate) fn paint_subview(
                     left: m,
                     top: chip_y,
                     right: m + ctx.dip(40),
-                    bottom: chip_y + ctx.dip(20),
+                    bottom: chip_y + ctx.dip(22),
                 },
                 "Body",
             );
-            let mut cx = m + ctx.dip(40);
-            for (label, var_tok) in [
-                ("Date", "{{date}}"),
-                ("Time", "{{time}}"),
-                ("Clipboard", "{{clip}}"),
-                ("Name", "{{name}}"),
-                ("ID", "{{uuid}}"),
-            ] {
-                let cw = ctx.dip((label.len() as i32 * 7 + 16).max(38));
-                if cx + cw > width - m {
-                    break;
-                }
-                let vrc = RECT {
-                    left: cx,
-                    top: chip_y,
-                    right: cx + cw,
-                    bottom: chip_y + ctx.dip(19),
-                };
-                canvas.rounded_bordered_alpha(vrc, ctx.dip(9), p.accent, 26, p.accent, 130);
-                canvas.text_centered(ctx.fonts.micro, p.accent, vrc, label);
-                hits.push((vrc, SubViewHit::TemplateInsertVar(var_tok)));
-                cx += cw + ctx.dip(4);
-            }
-            // Sleek Fluent rounded container behind child EDIT `subview_body_hwnd`
+            let var_w = ctx.dip(68);
+            let var_rc = RECT {
+                left: width - m - var_w,
+                top: chip_y,
+                right: width - m,
+                bottom: chip_y + ctx.dip(21),
+            };
+            canvas.rounded_bordered_alpha(var_rc, ctx.dip(6), p.accent, 28, p.accent, 145);
+            crate::popup_paint::draw_label_with_chevron(
+                canvas, ctx, var_rc, p.accent, p.accent, "+ Var",
+            );
+            hits.push((var_rc, SubViewHit::TemplateOpenVarMenu));
+
+            // Sleek Fluent rounded container behind opaque `FieldHost` -> `subview_body_hwnd`
             let by = body_top + ctx.dip(79);
-            let body_box_bot = (body_bot - ctx.dip(26)).max(by + ctx.dip(56));
+            let body_box_bot = (body_bot - ctx.dip(40)).max(by + ctx.dip(56));
             let body_box = RECT {
                 left: m,
                 top: by,
                 right: width - m,
                 bottom: body_box_bot,
             };
-            canvas.rounded_bordered_alpha(body_box, ctx.dip(7), field_bg, 255, field_border, 220);
-
-            // Live inline `@` / `{{` variable mention dropdown (click inserts rich pill chip)
-            let mention_y = body_box_bot + ctx.dip(6);
-            let mention_active = if !ctx.subview_body_hwnd.is_null() {
-                let (_, caret) = crate::rich_edit::get_selection(ctx.subview_body_hwnd);
-                crate::rich_edit::detect_template_mention(&tf.body, caret)
-                    .map(|(trig_start, prefix)| {
-                        let matches = crate::rich_edit::filter_template_mentions(&prefix);
-                        (trig_start, caret, matches)
-                    })
-                    .filter(|(_, _, m)| !m.is_empty())
-            } else {
-                None
-            };
-            if let Some((trig_start, caret, matches)) = mention_active {
-                let row_h = ctx.dip(22);
-                let visible = matches.len().min(6);
-                let drop_h = visible as i32 * row_h + ctx.dip(8);
-                let drop_w = (width - m * 2).min(ctx.dip(240));
-                let drop_top = (body_box_bot - drop_h - ctx.dip(6)).max(by + ctx.dip(4));
-                let drop_rc = RECT {
-                    left: m + ctx.dip(6),
-                    top: drop_top,
-                    right: m + ctx.dip(6) + drop_w,
-                    bottom: drop_top + drop_h,
+            let body_focused = !ctx.subview_body_hwnd.is_null()
+                && unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                        == ctx.subview_body_hwnd
                 };
-                canvas.rounded_bordered_alpha(
-                    drop_rc,
-                    ctx.dip(7),
-                    if ctx.dark { 0x1E2128 } else { 0xFFFFFF },
-                    252,
-                    p.accent,
-                    160,
-                );
-                for (i, (name, desc)) in matches.iter().take(visible).enumerate() {
-                    let ry = drop_rc.top + ctx.dip(4) + i as i32 * row_h;
-                    let rrc = RECT {
-                        left: drop_rc.left + ctx.dip(4),
-                        top: ry,
-                        right: drop_rc.right - ctx.dip(4),
-                        bottom: ry + row_h - ctx.dip(2),
-                    };
-                    if i == 0 {
-                        canvas.rounded_rect_alpha(rrc, ctx.dip(5), p.accent, 34);
-                    }
-                    let tok_lbl = format!("{{{{{name}}}}}");
-                    canvas.text(
-                        ctx.fonts.mono_small,
-                        p.accent,
-                        RECT {
-                            left: rrc.left + ctx.dip(6),
-                            top: rrc.top,
-                            right: rrc.left + ctx.dip(92),
-                            bottom: rrc.bottom,
-                        },
-                        &tok_lbl,
-                    );
-                    canvas.text(
-                        ctx.fonts.micro,
-                        p.muted,
-                        RECT {
-                            left: rrc.left + ctx.dip(94),
-                            top: rrc.top,
-                            right: rrc.right - ctx.dip(6),
-                            bottom: rrc.bottom,
-                        },
-                        desc,
-                    );
-                    hits.push((
-                        rrc,
-                        SubViewHit::TemplateMentionInsert(trig_start, caret, name),
-                    ));
-                }
-            }
+            canvas.rounded_bordered_alpha(
+                body_box,
+                ctx.dip(7),
+                field_bg,
+                255,
+                if body_focused { p.accent } else { field_border },
+                if body_focused { 220 } else { 190 },
+            );
+
+            // Live `@mention` autocomplete dropdown is hosted in `ctx.mention_popup`
+            // (non-activating floating `WS_POPUP`) so it always stays visible above `subview_body_host`.
+            let mention_y = body_box_bot + ctx.dip(5);
+            let guide_y = mention_y + ctx.dip(17);
+            canvas.text(
+                ctx.fonts.micro,
+                p.subtle,
+                RECT {
+                    left: m,
+                    top: guide_y,
+                    right: width - m,
+                    bottom: guide_y + ctx.dip(16),
+                },
+                "{{label}} text · {{label=val}} default · {{label|A|B}} pick 1 · {{label+A+B}} multi",
+            );
             // Live detected `{{mention}}` rich chips strip below the body editor
             if let Some(ref err) = tf.error {
                 canvas.text(
@@ -952,9 +909,10 @@ pub(crate) fn paint_subview(
                                 clipvaz_core::template::TemplateToken::VarDefault {
                                     name, ..
                                 }
-                                | clipvaz_core::template::TemplateToken::Choice { name, .. } => {
-                                    (name.clone(), true)
-                                }
+                                | clipvaz_core::template::TemplateToken::Choice { name, .. }
+                                | clipvaz_core::template::TemplateToken::MultiChoice {
+                                    name, ..
+                                } => (name.clone(), true),
                                 clipvaz_core::template::TemplateToken::Literal(_) => continue,
                             };
                             if !seen.iter().any(|s| s == &lbl) {
@@ -972,7 +930,7 @@ pub(crate) fn paint_subview(
                                     right: width - m,
                                     bottom: mention_y + mh,
                                 },
-                                "Insert a field above or type {{name}} to fill when pasting",
+                                "Type @ in Body to autofill or add a variable · or click + Var",
                             );
                         } else {
                             canvas.text(
@@ -1118,164 +1076,6 @@ pub(crate) fn paint_subview(
                     hits.push((glob_rc, SubViewHit::TemplateToggleGlobal));
                 }
             }
-        }
-        Route::FindReplace(fr) => {
-            canvas.text(
-                ctx.fonts.micro,
-                p.muted,
-                RECT {
-                    left: m,
-                    top: body_top,
-                    right: width - m,
-                    bottom: body_top + ctx.dip(16),
-                },
-                "Find",
-            );
-            paint_input_box(
-                canvas,
-                ctx,
-                RECT {
-                    left: m,
-                    top: body_top + ctx.dip(17),
-                    right: width - m,
-                    bottom: body_top + ctx.dip(47),
-                },
-            );
-            canvas.text(
-                ctx.fonts.micro,
-                p.muted,
-                RECT {
-                    left: m,
-                    top: body_top + ctx.dip(54),
-                    right: width - m,
-                    bottom: body_top + ctx.dip(70),
-                },
-                "Replace with",
-            );
-            paint_input_box(
-                canvas,
-                ctx,
-                RECT {
-                    left: m,
-                    top: body_top + ctx.dip(71),
-                    right: width - m,
-                    bottom: body_top + ctx.dip(101),
-                },
-            );
-            let reg_y = body_top + ctx.dip(108);
-            let reg_rc = RECT {
-                left: m,
-                top: reg_y,
-                right: m + ctx.dip(116),
-                bottom: reg_y + ctx.dip(24),
-            };
-            canvas.rounded_bordered_alpha(
-                reg_rc,
-                ctx.dip(6),
-                if fr.use_regex { p.accent } else { p.card_well },
-                if fr.use_regex { 48 } else { 220 },
-                if fr.use_regex {
-                    p.accent
-                } else {
-                    p.card_border
-                },
-                210,
-            );
-            canvas.text_centered(
-                ctx.fonts.micro,
-                if fr.use_regex { p.accent } else { p.fg },
-                reg_rc,
-                if fr.use_regex {
-                    "✓ Pattern (Regex)"
-                } else {
-                    "Pattern (Regex)"
-                },
-            );
-            hits.push((reg_rc, SubViewHit::FindToggleRegex));
-
-            let match_count = if fr.find.is_empty() || fr.error.is_some() {
-                None
-            } else {
-                clipvaz_core::mini_tools::find_and_replace(
-                    &ctx.preview_text,
-                    &fr.find,
-                    "",
-                    fr.use_regex,
-                )
-                .ok()
-                .map(|(_, n)| n)
-            };
-            if let Some(n) = match_count {
-                let lbl = match n {
-                    0 => "0 matches".to_owned(),
-                    1 => "1 match".to_owned(),
-                    k => format!("{k} matches"),
-                };
-                let mc_rc = RECT {
-                    left: reg_rc.right + ctx.dip(8),
-                    top: reg_y,
-                    right: (reg_rc.right + ctx.dip(98)).min(width - m),
-                    bottom: reg_y + ctx.dip(24),
-                };
-                let col = if n > 0 { 0x10B981u32 } else { p.muted };
-                canvas.rounded_bordered_alpha(mc_rc, ctx.dip(6), col, 24, col, 125);
-                canvas.text_centered(ctx.fonts.micro, col, mc_rc, &lbl);
-            }
-
-            if let Some(ref err) = fr.error {
-                canvas.text(
-                    ctx.fonts.micro,
-                    0xEF4444,
-                    RECT {
-                        left: m,
-                        top: reg_rc.bottom + ctx.dip(8),
-                        right: width - m,
-                        bottom: reg_rc.bottom + ctx.dip(26),
-                    },
-                    err,
-                );
-            }
-
-            let btn_y = foot_top + ctx.dip(5);
-            let btn_h = ctx.dip(26);
-            let can_replace = !fr.find.is_empty() && fr.error.is_none() && match_count != Some(0);
-            let apply_rc = RECT {
-                left: width - m - ctx.dip(104),
-                top: btn_y,
-                right: width - m,
-                bottom: btn_y + btn_h,
-            };
-            canvas.rounded_rect_alpha(
-                apply_rc,
-                ctx.dip(6),
-                if can_replace { p.accent } else { p.card_well },
-                if can_replace { 255 } else { 190 },
-            );
-            canvas.text_centered(
-                ctx.fonts.small,
-                if can_replace {
-                    contrast_ink(p.accent)
-                } else {
-                    p.muted
-                },
-                apply_rc,
-                "Replace All",
-            );
-            if can_replace {
-                hits.push((apply_rc, SubViewHit::FindApply));
-            }
-
-            canvas.text(
-                ctx.fonts.micro,
-                p.muted,
-                RECT {
-                    left: m,
-                    top: btn_y + ctx.dip(5),
-                    right: apply_rc.left - ctx.dip(8),
-                    bottom: btn_y + btn_h,
-                },
-                "Enter Replace · Esc Back",
-            );
         }
         Route::OcrView(ocr) => {
             let field_bg = crate::render::Palette::field_bg(ctx.dark);
@@ -1884,7 +1684,7 @@ pub(crate) fn paint_subview(
             }
 
             // ── 2. Preferences (4 rows — smart defaults, technical modes handled automatically) ──
-            let g2 = draw_group_frame(canvas, &mut y, "Preferences", 4);
+            let g2 = draw_group_frame(canvas, &mut y, "Preferences", 5);
 
             // 2.0 Translate To
             let r = row_rect(g2, 0);
@@ -1997,6 +1797,51 @@ pub(crate) fn paint_subview(
                 .short_label();
                 paint_settings_dropdown(canvas, ctx, r, eng_lbl, ctx.dip(88));
                 hits.push((r, SubViewHit::SettingsSelectOcrEngine));
+            }
+
+            // 2.4 FFmpeg Media Engine — optional 1-click install / cancel / remove
+            let r = row_rect(g2, 4);
+            if r.bottom > clip_top && r.top < clip_bot {
+                let ff_sub = if ctx.ffmpeg_installing {
+                    if ctx.ffmpeg_install_verifying {
+                        "Verifying SHA-256 checksum…".to_owned()
+                    } else {
+                        format!("Downloading FFmpeg… {}% (~114 MB)", ctx.ffmpeg_install_pct)
+                    }
+                } else if sc.ffmpeg_managed_installed {
+                    format!(
+                        "Managed add-on installed ({})",
+                        clipvaz_core::file_list::format_file_size(sc.ffmpeg_disk_bytes)
+                    )
+                } else if ctx.ffmpeg_available == Some(true) {
+                    "Using system FFmpeg from PATH".to_owned()
+                } else {
+                    "Optional · Video & audio tools (~114 MB)".to_owned()
+                };
+                paint_settings_group_row(
+                    canvas,
+                    ctx,
+                    r,
+                    SettingsRowSpec {
+                        icon: "\u{E714}",
+                        title: "FFmpeg Media Engine",
+                        subtitle: &ff_sub,
+                        destructive: false,
+                        top_divider: true,
+                        right_reserve_dip: 108,
+                    },
+                );
+                let btn_lbl = if ctx.ffmpeg_installing {
+                    "Cancel"
+                } else if sc.ffmpeg_managed_installed {
+                    "Remove"
+                } else if ctx.ffmpeg_available == Some(true) {
+                    "System"
+                } else {
+                    "Install"
+                };
+                paint_settings_dropdown(canvas, ctx, r, btn_lbl, ctx.dip(88));
+                hits.push((r, SubViewHit::SettingsFfmpegAddon));
             }
 
             // ── 3. Privacy & Data (9 rows — screen protection & backup cleanly grouped) ──
@@ -3642,7 +3487,6 @@ pub(crate) fn primary_submit_hit(
     }
     match route {
         Route::TemplateEditor(_) if ctrl_down => Some(SubViewHit::TemplateSave),
-        Route::FindReplace(_) => Some(SubViewHit::FindApply),
         Route::OcrView(_) if ctrl_down => Some(SubViewHit::OcrPaste),
         Route::PickView(_) => Some(SubViewHit::PickPaste),
         Route::SnipView(_) => Some(SubViewHit::SnipPaste),

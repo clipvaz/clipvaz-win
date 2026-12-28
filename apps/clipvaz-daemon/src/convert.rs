@@ -3,7 +3,7 @@
 //! - Strict Windows safety guards (OneDrive Cloud-Only `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`,
 //!   UNC network path confirmation, free disk budget check, non-zero file check).
 //! - Cooperative `CancelToken` with automatic partial `.part` temp file cleanup.
-//! - Tier 3 lazy `ffmpeg` probe (`OnceLock<Option<PathBuf>>`) — NEVER called during startup/idle.
+//! - Tier 3 lazy `ffmpeg` probe (`Mutex<Option<Option<PathBuf>>>`) — NEVER called during startup/idle.
 //! - Outputs saved under `%LOCALAPPDATA%\Clipvaz\tmp_drop` for clipboard-first auto-copy (`CF_HDROP`).
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use clipvaz_core::convert::{
     CancelToken, ConvertError, MAX_WAV_BYTES, MAX_ZIP_INPUT_BYTES, check_disk_budget,
@@ -40,22 +40,34 @@ const MAX_ACTIVE_JOBS: usize = 8;
 const MAX_TEXT_CONVERT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Lazy cached `ffmpeg` location (Tier 3). NEVER probed during startup, idle, or scrolling.
-static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// Uses `Mutex<Option<Option<PathBuf>>>` so installing/removing the managed add-on invalidates it.
+static FFMPEG_PATH: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
-/// Probes `ffmpeg` on `PATH` ONLY when explicitly requested by a Tier 3 media action.
-pub fn probe_ffmpeg_lazy() -> Option<&'static Path> {
-    FFMPEG_PATH
-        .get_or_init(|| {
-            let path_env = std::env::var_os("PATH")?;
-            for dir in std::env::split_paths(&path_env) {
-                let cand = dir.join("ffmpeg.exe");
-                if cand.is_file() {
-                    return Some(cand);
-                }
+/// Invalidates the cached `ffmpeg` probe result after managed add-on install or removal.
+pub fn invalidate_ffmpeg_probe_cache() {
+    if let Ok(mut guard) = FFMPEG_PATH.lock() {
+        *guard = None;
+    }
+}
+
+/// Probes managed `ffmpeg` first, then `PATH`, ONLY when explicitly requested by a Tier 3 action.
+pub fn probe_ffmpeg_lazy() -> Option<PathBuf> {
+    let mut guard = FFMPEG_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        return cached.clone();
+    }
+    let found = crate::ffmpeg_addon::managed_ffmpeg_exe().or_else(|| {
+        let path_env = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
             }
-            None
-        })
-        .as_deref()
+        }
+        None
+    });
+    *guard = Some(found.clone());
+    found
 }
 
 /// Returns whether a local path is marked Cloud-Only/Offline (OneDrive placeholder).
@@ -69,7 +81,7 @@ pub fn is_cloud_only_file(path: &Path) -> bool {
         && (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0
 }
 
-fn free_disk_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(dir: &Path) -> Option<u64> {
     let wide: Vec<u16> = OsStr::new(dir.as_os_str())
         .encode_wide()
         .chain(std::iter::once(0))
@@ -935,7 +947,7 @@ mod tests {
         assert_eq!(unc.state, WireConvertState::Failed);
         assert!(unc.error.unwrap_or_default().contains("Network"));
         assert!(
-            FFMPEG_PATH.get().is_none(),
+            FFMPEG_PATH.lock().unwrap().is_none(),
             "ffmpeg must NEVER be probed at idle"
         );
     }

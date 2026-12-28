@@ -21,6 +21,8 @@ mod crypto;
 #[cfg(windows)]
 mod egress;
 #[cfg(windows)]
+mod ffmpeg_addon;
+#[cfg(windows)]
 mod image_codec;
 #[cfg(windows)]
 mod instance;

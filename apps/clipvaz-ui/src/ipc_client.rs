@@ -1334,12 +1334,64 @@ impl DaemonClient {
         Ok(out)
     }
 
-    /// Lazily probes whether optional Tier 3 `ffmpeg` is available on daemon `PATH`.
-    pub fn probe_ffmpeg_tier3(&mut self) -> Result<bool, ClientError> {
+    /// Lazily probes whether optional Tier 3 `ffmpeg` is available (managed install or `PATH`).
+    pub fn probe_ffmpeg_tier3(&mut self) -> Result<(bool, bool, u64), ClientError> {
         let (_, _, out) = self.send_expect(Request::ProbeFfmpegTier3, |r| match r {
-            Reply::FfmpegAvailability { available } => Some(available),
+            Reply::FfmpegAvailability {
+                available,
+                managed_installed,
+                disk_bytes,
+            } => Some((available, managed_installed, disk_bytes)),
             _ => None,
         })?;
+        Ok(out)
+    }
+
+    /// Starts non-blocking download and SHA-256 verification of the managed `ffmpeg` add-on.
+    pub fn install_ffmpeg_addon(
+        &mut self,
+    ) -> Result<clipvaz_protocol::AddonInstallStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::InstallFfmpegAddon, |r| match r {
+            Reply::AddonInstallStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Polls progress of an active managed `ffmpeg` add-on installation.
+    pub fn poll_ffmpeg_addon_install(
+        &mut self,
+    ) -> Result<clipvaz_protocol::AddonInstallStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::PollFfmpegAddonInstall, |r| match r {
+            Reply::AddonInstallStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Cancels an active managed `ffmpeg` add-on download/extraction.
+    pub fn cancel_ffmpeg_addon_install(
+        &mut self,
+    ) -> Result<clipvaz_protocol::AddonInstallStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::CancelFfmpegAddonInstall, |r| match r {
+            Reply::AddonInstallStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Removes the managed `ffmpeg` add-on to free disk space.
+    pub fn remove_ffmpeg_addon(&mut self) -> Result<(bool, bool, u64), ClientError> {
+        let sequence = self.next_seq()?;
+        let (_, _, out) =
+            self.send_expect(Request::RemoveFfmpegAddon { sequence }, |r| match r {
+                Reply::FfmpegAvailability {
+                    available,
+                    managed_installed,
+                    disk_bytes,
+                } => Some((available, managed_installed, disk_bytes)),
+                _ => None,
+            })?;
         Ok(out)
     }
 

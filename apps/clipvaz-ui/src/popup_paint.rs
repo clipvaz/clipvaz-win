@@ -21,7 +21,8 @@ use crate::popup_layout::{
     item_display_text, item_row_metrics, row_action_rects, source_app_fallback_glyph,
 };
 use crate::popup_state::{
-    ActiveTab, MAX_QUEUE_LEN, PopupState, PopupStatus, parse_query, suggest_at_completion,
+    ActiveTab, MAX_QUEUE_LEN, PlaceholderAnimator, PopupState, PopupStatus, parse_query,
+    suggest_at_completion,
 };
 use crate::render::Palette;
 use crate::render::{Canvas, contrast_ink};
@@ -295,43 +296,52 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
 
         if display_query.is_empty() && chips.is_empty() {
             let is_id = ctx.state.is_id();
-            let curr_hint = ctx.placeholder_anim.current_text(is_id);
-            if let Some(prev_hint) = ctx.placeholder_anim.prev_text(is_id) {
-                let t = ctx.placeholder_anim.eased();
-                let slide_px = ctx.dip(12) as f32;
-                let prev_dy = -(t * slide_px).round() as i32;
-                let curr_dy = ((1.0 - t) * slide_px).round() as i32;
-                let prev_col = lerp_rgb(p.muted, p.bg, t);
-                let curr_col = lerp_rgb(p.bg, p.muted, t);
-                canvas.set_clip_y(
-                    search_rect.top + ctx.dip(4),
-                    search_rect.bottom - ctx.dip(4),
-                );
+            if !edit_focused {
                 canvas.text(
                     ctx.fonts.search,
-                    prev_col,
-                    RECT {
-                        left: search_rect.left,
-                        top: search_rect.top + prev_dy,
-                        right: search_rect.right,
-                        bottom: search_rect.bottom + prev_dy,
-                    },
-                    prev_hint,
+                    p.muted,
+                    search_rect,
+                    PlaceholderAnimator::unfocused_text(is_id),
                 );
-                canvas.text(
-                    ctx.fonts.search,
-                    curr_col,
-                    RECT {
-                        left: search_rect.left,
-                        top: search_rect.top + curr_dy,
-                        right: search_rect.right,
-                        bottom: search_rect.bottom + curr_dy,
-                    },
-                    curr_hint,
-                );
-                canvas.clear_clip_y();
             } else {
-                canvas.text(ctx.fonts.search, p.muted, search_rect, curr_hint);
+                let curr_hint = ctx.placeholder_anim.current_text(is_id);
+                if let Some(prev_hint) = ctx.placeholder_anim.prev_text(is_id) {
+                    let t = ctx.placeholder_anim.eased();
+                    let slide_px = ctx.dip(12) as f32;
+                    let prev_dy = -(t * slide_px).round() as i32;
+                    let curr_dy = ((1.0 - t) * slide_px).round() as i32;
+                    let prev_col = lerp_rgb(p.muted, p.bg, t);
+                    let curr_col = lerp_rgb(p.bg, p.muted, t);
+                    canvas.set_clip_y(
+                        search_rect.top + ctx.dip(4),
+                        search_rect.bottom - ctx.dip(4),
+                    );
+                    canvas.text(
+                        ctx.fonts.search,
+                        prev_col,
+                        RECT {
+                            left: search_rect.left,
+                            top: search_rect.top + prev_dy,
+                            right: search_rect.right,
+                            bottom: search_rect.bottom + prev_dy,
+                        },
+                        prev_hint,
+                    );
+                    canvas.text(
+                        ctx.fonts.search,
+                        curr_col,
+                        RECT {
+                            left: search_rect.left,
+                            top: search_rect.top + curr_dy,
+                            right: search_rect.right,
+                            bottom: search_rect.bottom + curr_dy,
+                        },
+                        curr_hint,
+                    );
+                    canvas.clear_clip_y();
+                } else {
+                    canvas.text(ctx.fonts.search, p.muted, search_rect, curr_hint);
+                }
             }
             if edit_focused && ctx.caret_visible {
                 canvas.fill_rect_alpha(
@@ -424,16 +434,21 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
         }
     }
     if ctx.state.query_error.is_some() {
+        let err_lbl = if width < ctx.dip(300) {
+            "Bad regex"
+        } else {
+            "Invalid regex"
+        };
         canvas.text_right(
             ctx.fonts.micro,
             0xf87171,
             RECT {
-                left: hdr_btns.mini_mode.left - ctx.dip(78),
+                left: (hdr_btns.mini_mode.left - ctx.dip(78)).max(ctx.dip(34)),
                 top: 0,
                 right: hdr_btns.mini_mode.left - ctx.dip(6),
                 bottom: search_h,
             },
-            "Invalid regex",
+            err_lbl,
         );
     }
     // Top-right 3 compact header buttons: Pin Mini Mode, Settings, Close.
@@ -510,26 +525,27 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
     let active_cat = ctx.current_effective_category();
     let is_id = ctx.state.is_id();
     if let Some(sess) = ctx.state.active_session.as_ref() {
-        let ren_rc = RECT {
-            left: width - m - ctx.dip(68),
-            top: sec_top,
-            right: width - m,
-            bottom: sec_top + ctx.dip(22),
-        };
-        let count_txt = match ctx.state.items.len() {
-            0 => String::new(),
-            1 => "1 clip".to_owned(),
-            n => format!("{n} clips"),
+        let ren_rc = crate::popup_layout::session_rename_rect(width, m, sec_top, |v| ctx.dip(v));
+        let show_count = width >= ctx.dip(320);
+        let count_txt = if show_count {
+            match ctx.state.items.len() {
+                0 => String::new(),
+                1 => "1 clip".to_owned(),
+                n => format!("{n} clips"),
+            }
+        } else {
+            String::new()
         };
         let count_w = if count_txt.is_empty() { 0 } else { ctx.dip(52) };
         let back_label = format!("← {}", sess.name);
+        let back_right = (ren_rc.left - count_w - ctx.dip(8)).max(m + ctx.dip(24));
         canvas.text(
             ctx.fonts.label,
             p.accent,
             RECT {
                 left: m,
                 top: sec_top,
-                right: (ren_rc.left - count_w - ctx.dip(8)).max(m + ctx.dip(80)),
+                right: back_right,
                 bottom: sec_top + ctx.dip(22),
             },
             &back_label,
@@ -539,7 +555,7 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 ctx.fonts.micro,
                 p.muted,
                 RECT {
-                    left: ren_rc.left - count_w - ctx.dip(6),
+                    left: (ren_rc.left - count_w - ctx.dip(6)).max(back_right),
                     top: sec_top,
                     right: ren_rc.left - ctx.dip(6),
                     bottom: sec_top + ctx.dip(22),
@@ -555,7 +571,12 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
             p.card_border,
             if glass { 205 } else { 240 },
         );
-        canvas.text_centered(ctx.fonts.micro, p.secondary, ren_rc, "\u{E8AC} Rename");
+        let ren_lbl = if width < ctx.dip(300) {
+            "\u{E8AC}"
+        } else {
+            "\u{E8AC} Rename"
+        };
+        canvas.text_centered(ctx.fonts.micro, p.secondary, ren_rc, ren_lbl);
     } else {
         let tab = ctx.state.active_tab;
         let tabs = TabBarRects::compute(width, m, sec_top, active_cat, |v| ctx.dip(v));
@@ -616,11 +637,15 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 right: clear_r.left,
                 bottom: tabs.history.bottom,
             };
-            let hist_lbl = format!(
-                "{} · {}",
-                if is_id { "Riwayat" } else { "History" },
-                cat.label(is_id)
-            );
+            let hist_lbl = if width < ctx.dip(360) {
+                cat.label(is_id).to_owned()
+            } else {
+                format!(
+                    "{} · {}",
+                    if is_id { "Riwayat" } else { "History" },
+                    cat.label(is_id)
+                )
+            };
             canvas.text(
                 ctx.fonts.label,
                 if tab == ActiveTab::History {
@@ -638,7 +663,13 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
             } else {
                 "\u{E70D}" // ChevronDown (Segoe Fluent Icons)
             };
-            let base_lbl = if is_id { "Riwayat" } else { "History" };
+            let base_lbl = if width < ctx.dip(295) {
+                if is_id { "Riw" } else { "Hist" }
+            } else if is_id {
+                "Riwayat"
+            } else {
+                "History"
+            };
             let hist_col = if tab == ActiveTab::History {
                 p.fg
             } else {
@@ -668,7 +699,13 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 p.muted
             },
             tabs.sessions,
-            if is_id { "Sesi" } else { "Sessions" },
+            if width < ctx.dip(295) {
+                if is_id { "Sesi" } else { "Sess" }
+            } else if is_id {
+                "Sesi"
+            } else {
+                "Sessions"
+            },
         );
         canvas.text_centered(
             ctx.fonts.label,
@@ -678,7 +715,13 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 p.muted
             },
             tabs.templates,
-            if is_id { "Templat" } else { "Templates" },
+            if width < ctx.dip(295) {
+                "Tmpl"
+            } else if is_id {
+                "Templat"
+            } else {
+                "Templates"
+            },
         );
     }
 
@@ -769,23 +812,15 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
             p.hairline,
             160,
         );
+        canvas.set_clip_x(cat.chips_clip.left, cat.chips_clip.right);
         for chip in &cat.chips {
             if chip.rect.right <= cat.chips_clip.left || chip.rect.left >= cat.chips_clip.right {
-                continue;
-            }
-            let draw_r = RECT {
-                left: chip.rect.left.max(cat.chips_clip.left),
-                top: chip.rect.top,
-                right: chip.rect.right.min(cat.chips_clip.right),
-                bottom: chip.rect.bottom,
-            };
-            if draw_r.right - draw_r.left < ctx.dip(16) {
                 continue;
             }
             let is_active = active_cat == chip.filter;
             let count = ctx.state.category_counts.get(chip.filter);
             canvas.rounded_bordered_alpha(
-                draw_r,
+                chip.rect,
                 ctx.dip(10),
                 if is_active { p.accent } else { p.card_bg },
                 if is_active {
@@ -824,9 +859,27 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 } else {
                     p.secondary
                 },
-                draw_r,
+                chip.rect,
                 &pill_txt,
             );
+        }
+        canvas.clear_clip_x();
+        // Compact ‹ / › scroll pills appear only when chips actually overflow left or right.
+        for (opt_rc, glyph) in [
+            (cat.scroll_left_rect, "\u{E76B}"),
+            (cat.scroll_right_rect, "\u{E76C}"),
+        ] {
+            if let Some(rc) = opt_rc {
+                canvas.rounded_bordered_alpha(
+                    rc,
+                    ctx.dip(10),
+                    p.card_bg,
+                    if glass { 225 } else { 245 },
+                    p.card_border,
+                    if glass { 215 } else { 240 },
+                );
+                canvas.text_centered(ctx.fonts.icon_small, p.fg, rc, glyph);
+            }
         }
         // Pinned [×] clear/close button on the right edge of the category strip
         canvas.rounded_bordered_alpha(
@@ -1672,7 +1725,7 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                     195,
                 );
                 if let Some(thumb) = ctx.row_thumbs.get(&item.id) {
-                    canvas.blit_bgra_cover_rounded(
+                    canvas.blit_bgra_rounded(
                         RECT {
                             left: img_area.left + 1,
                             top: img_area.top + 1,
@@ -2096,21 +2149,25 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 } else {
                     (p.accent, "Paste")
                 };
-                let chev_w = ctx.dip(12);
-                let text_rc = RECT {
-                    left: paste_rect.left,
-                    top: paste_rect.top,
-                    right: (paste_rect.right - chev_w).max(paste_rect.left),
-                    bottom: paste_rect.bottom,
-                };
-                let chev_rc = RECT {
-                    left: (paste_rect.right - chev_w).max(paste_rect.left),
-                    top: paste_rect.top,
-                    right: paste_rect.right,
-                    bottom: paste_rect.bottom,
-                };
-                canvas.text_right(ctx.fonts.micro, hint_col, text_rc, hint_lbl);
-                canvas.text_centered(ctx.fonts.icon, hint_col, chev_rc, "\u{E76C}");
+                if paste_rect.right - paste_rect.left >= ctx.dip(40) {
+                    let chev_w = ctx.dip(12);
+                    let text_rc = RECT {
+                        left: paste_rect.left,
+                        top: paste_rect.top,
+                        right: (paste_rect.right - chev_w).max(paste_rect.left),
+                        bottom: paste_rect.bottom,
+                    };
+                    let chev_rc = RECT {
+                        left: (paste_rect.right - chev_w).max(paste_rect.left),
+                        top: paste_rect.top,
+                        right: paste_rect.right,
+                        bottom: paste_rect.bottom,
+                    };
+                    canvas.text_right(ctx.fonts.micro, hint_col, text_rc, hint_lbl);
+                    canvas.text_centered(ctx.fonts.icon, hint_col, chev_rc, "\u{E76C}");
+                } else {
+                    canvas.text_centered(ctx.fonts.icon, hint_col, paste_rect, "\u{E76C}");
+                }
                 canvas.rounded_bordered_alpha(
                     more_rect,
                     ctx.dip(6),
@@ -2599,6 +2656,39 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
         let name = active_ws.map(|w| w.name.as_str()).unwrap_or("Personal");
         (name.to_owned(), active_ws_accent, true)
     };
+    let hints_right = width - m;
+    let hints_left = if ctx.state.status == PopupStatus::Ready {
+        let hint_items: &[(&str, &str, i32)] = if width < ctx.dip(315) {
+            &[("Paste", "↵", 18), ("", "Esc", 26)]
+        } else {
+            &[("Paste", "↵", 18), ("Fav", "P", 18), ("", "Esc", 26)]
+        };
+        draw_footer_hint(
+            &mut canvas,
+            ctx,
+            footer_top,
+            height,
+            hints_right,
+            hint_items,
+        )
+    } else {
+        let hint_txt = ctx.state.footer_hint();
+        let hint_w = canvas
+            .measure_text_width(ctx.fonts.micro, &hint_txt)
+            .min((hints_right - m).max(0));
+        canvas.text_right(
+            ctx.fonts.micro,
+            p.subtle,
+            RECT {
+                left: (hints_right - hint_w).max(m),
+                top: footer_top,
+                right: hints_right,
+                bottom: height,
+            },
+            &hint_txt,
+        );
+        hints_right - hint_w
+    };
     let dot_sz = ctx.dip(6);
     let dot_y = footer_top + (height - footer_top - dot_sz) / 2;
     canvas.rounded_rect_alpha(
@@ -2612,70 +2702,57 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
         dot_color,
         220,
     );
+    let text_left = m + dot_sz + ctx.dip(6);
+    let max_left_edge = (hints_left - ctx.dip(8)).max(text_left);
+    let text_max_right = if pill_has_chevron {
+        ctx.dip(164)
+            .min((max_left_edge - ctx.dip(15)).max(text_left))
+    } else {
+        ctx.dip(180).min(max_left_edge)
+    };
     let pill_rc = RECT {
         left: m,
         top: footer_top,
-        right: ctx.dip(170),
+        right: if pill_has_chevron {
+            (text_max_right + ctx.dip(15)).min(max_left_edge)
+        } else {
+            text_max_right
+        },
         bottom: height,
     };
-    let text_left = m + dot_sz + ctx.dip(6);
-    let text_max_right = if pill_has_chevron {
-        ctx.dip(164)
-    } else {
-        ctx.dip(180)
-    };
-    canvas.text(
-        ctx.fonts.small,
-        pill_fg,
-        RECT {
-            left: text_left,
-            top: footer_top,
-            right: text_max_right,
-            bottom: height,
-        },
-        &pill_label,
-    );
-    if pill_has_chevron {
+    if text_max_right > text_left {
+        canvas.text(
+            ctx.fonts.small,
+            pill_fg,
+            RECT {
+                left: text_left,
+                top: footer_top,
+                right: text_max_right,
+                bottom: height,
+            },
+            &pill_label,
+        );
+    }
+    if pill_has_chevron && text_max_right > text_left {
         let lbl_w = canvas
             .measure_text_width(ctx.fonts.small, &pill_label)
             .min(text_max_right - text_left);
         let chev_left = text_left + lbl_w + ctx.dip(3);
-        canvas.text_centered(
-            ctx.fonts.icon_small,
-            pill_fg,
-            RECT {
-                left: chev_left,
-                top: footer_top,
-                right: chev_left + ctx.dip(12),
-                bottom: height,
-            },
-            "\u{E70D}",
-        );
+        if chev_left + ctx.dip(12) <= max_left_edge {
+            canvas.text_centered(
+                ctx.fonts.icon_small,
+                pill_fg,
+                RECT {
+                    left: chev_left,
+                    top: footer_top,
+                    right: chev_left + ctx.dip(12),
+                    bottom: height,
+                },
+                "\u{E70D}",
+            );
+        }
     }
     ctx.ws_pill_rect.set(show_ws_ui.then_some(pill_rc));
-    let hints_right = width - m;
-    if ctx.state.status == PopupStatus::Ready {
-        draw_footer_hint(
-            &mut canvas,
-            ctx,
-            footer_top,
-            height,
-            hints_right,
-            &[("Paste", "↵", 18), ("Fav", "P", 18), ("", "Esc", 26)],
-        );
-    } else {
-        canvas.text_right(
-            ctx.fonts.micro,
-            p.subtle,
-            RECT {
-                left: ctx.dip(84),
-                top: footer_top,
-                right: hints_right,
-                bottom: height,
-            },
-            &ctx.state.footer_hint(),
-        );
-    }
 
     // Crisp 1px outer frame (top edge shifts to active workspace accent / Clean Mode emerald).
     let (border_hex, border_alpha) = (p.outer_border, 235);
@@ -3499,8 +3576,9 @@ fn draw_footer_hint(
     bottom: i32,
     mut right: i32,
     items: &[(&str, &str, i32)],
-) {
+) -> i32 {
     let p = ctx.palette;
+    let mut leftmost = right;
     for &(label, key, cap_dip) in items.iter().rev() {
         let label_w = if label.is_empty() {
             0
@@ -3531,6 +3609,8 @@ fn draw_footer_hint(
         };
         canvas.rounded_bordered_alpha(cap_rect, ctx.dip(4), p.keycap, 245, p.keycap_border, 245);
         canvas.text_centered(ctx.fonts.micro, p.secondary, cap_rect, key);
+        leftmost = cap_rect.left;
         right = cap_rect.left - ctx.dip(8);
     }
+    leftmost
 }

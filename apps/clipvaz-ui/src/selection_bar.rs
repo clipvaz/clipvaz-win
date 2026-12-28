@@ -308,19 +308,17 @@ fn paint_bar(hwnd: HWND, st: &BarState) {
     for (idx, (act, &br)) in st.actions.iter().zip(st.btn_rects.iter()).enumerate() {
         let hov = st.hovered == Some(idx);
         if hov {
-            canvas.rounded_bordered_alpha(br, dip(5), p.accent, 38, p.accent, 130);
+            canvas.rounded_bordered_alpha(br, dip(5), p.accent, 64, p.accent, 170);
         } else if act.is_accent {
-            canvas.rounded_bordered_alpha(br, dip(5), p.accent, 22, p.accent, 80);
+            canvas.rounded_bordered_alpha(br, dip(5), p.accent, 42, p.accent, 130);
         }
         let icon_c = if hov || act.is_accent {
             p.accent
         } else {
             p.muted
         };
-        let text_c = if hov {
+        let text_c = if hov || act.is_accent {
             p.fg
-        } else if act.is_accent {
-            p.accent
         } else {
             p.secondary
         };
@@ -476,6 +474,9 @@ fn dispatch_selection_action(
 ) {
     use clipvaz_core::smart_content::{TransformOp, apply_transform};
     match action {
+        SelectionActionId::Paste => {
+            crate::popup_menus::paste_text_reentrant_safe(cell, selected_text);
+        }
         SelectionActionId::Copy => {
             if shift_down {
                 crate::popup_menus::paste_text_reentrant_safe(cell, selected_text);

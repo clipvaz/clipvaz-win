@@ -1405,6 +1405,8 @@ pub enum PreviewCardAction {
     },
     CancelConvert,
     SaveConvertNext,
+    InstallFfmpegAddon,
+    CancelFfmpegAddon,
     UrlToggleParam(usize),
     UrlCopyRebuilt,
     UrlShowQr(u64),

@@ -1717,6 +1717,15 @@ impl PlaceholderAnimator {
         };
         Some(list[prev % list.len()])
     }
+
+    /// Static hint shown while the search box is not focused (pressing `Space` or `/` focuses it).
+    pub const fn unfocused_text(is_id: bool) -> &'static str {
+        if is_id {
+            "Tekan Space untuk cari / perintah"
+        } else {
+            "Press Space for search / commands"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1827,5 +1836,17 @@ mod category_filter_tests {
         assert!(!ClipKindFilter::Url.matches_item(&items[10]));
         assert!(!ClipKindFilter::Contacts.matches_item(&items[8]));
         assert!(ClipKindFilter::Contacts.matches_item(&items[9]));
+    }
+
+    #[test]
+    fn unfocused_placeholder_prompts_space_to_focus() {
+        assert_eq!(
+            PlaceholderAnimator::unfocused_text(false),
+            "Press Space for search / commands"
+        );
+        assert_eq!(
+            PlaceholderAnimator::unfocused_text(true),
+            "Tekan Space untuk cari / perintah"
+        );
     }
 }

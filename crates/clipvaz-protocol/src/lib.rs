@@ -653,6 +653,12 @@ pub enum Request {
         suffix: String,
     },
     ProbeFfmpegTier3,
+    InstallFfmpegAddon,
+    PollFfmpegAddonInstall,
+    CancelFfmpegAddonInstall,
+    RemoveFfmpegAddon {
+        sequence: u64,
+    },
     ListWorkspaces,
     SwitchWorkspace {
         sequence: u64,
@@ -995,6 +1001,8 @@ pub enum Reply {
     },
     FfmpegAvailability {
         available: bool,
+        managed_installed: bool,
+        disk_bytes: u64,
     },
     ShiftInsertApps {
         apps: Vec<String>,

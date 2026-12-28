@@ -3322,9 +3322,55 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                 ctx.invalidate();
             }
         }
-        SubViewHit::TemplateInsertVar(tok) => {
+        SubViewHit::TemplateOpenVarMenu => {
+            let (hwnd, dpi, dark, palette) = {
+                let mut ctx = cell.borrow_mut();
+                ctx.in_menu = true;
+                (ctx.hwnd, ctx.effective_dpi(), ctx.dark, ctx.palette)
+            };
+            let mut pt = windows_sys::Win32::Foundation::POINT::default();
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+            let presets: &[(usize, &str, &str)] = &[
+                (1, "Date  ·  {{date}}", "{{date}}"),
+                (2, "Time  ·  {{time}}", "{{time}}"),
+                (3, "Date & Time  ·  {{datetime}}", "{{datetime}}"),
+                (4, "Day  ·  {{day}}", "{{day}}"),
+                (5, "ISO Timestamp  ·  {{iso}}", "{{iso}}"),
+                (6, "Unix Epoch  ·  {{unix}}", "{{unix}}"),
+                (7, "UUID  ·  {{uuid}}", "{{uuid}}"),
+                (8, "Clipboard  ·  {{clip}}", "{{clip}}"),
+                (9, "User  ·  {{user}}", "{{user}}"),
+                (20, "Text input  ·  {{label}}", "{{label}}"),
+                (
+                    21,
+                    "Default value  ·  {{label=Default}}",
+                    "{{label=Default}}",
+                ),
+                (
+                    22,
+                    "Single choice  ·  {{label|A|B}}",
+                    "{{label|Option A|Option B}}",
+                ),
+                (
+                    23,
+                    "Multi-select  ·  {{label+A+B}}",
+                    "{{label+Item A+Item B}}",
+                ),
+            ];
+            let mut items = Vec::with_capacity(presets.len() + 1);
+            for &(id, label, _) in presets {
+                if id == 20 {
+                    items.push(MenuItem::Separator);
+                }
+                items.push(MenuItem::action(id, label));
+            }
+            let chosen =
+                crate::fluent_menu::show_fluent_menu(hwnd, pt.x, pt.y, dpi, dark, palette, items);
             let mut ctx = cell.borrow_mut();
-            if !ctx.subview_body_hwnd.is_null() {
+            ctx.in_menu = false;
+            if let Some((_, _, tok)) = presets.iter().find(|(id, _, _)| *id == chosen)
+                && !ctx.subview_body_hwnd.is_null()
+            {
                 let wtok: Vec<u16> = OsStr::new(tok)
                     .encode_wide()
                     .chain(std::iter::once(0))
@@ -3353,36 +3399,6 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                     fg,
                     accent,
                 );
-                if let Route::TemplateEditor(tf) = ctx.view_stack.current_mut() {
-                    tf.body = body;
-                    tf.error = None;
-                }
-                ctx.invalidate();
-            }
-        }
-        SubViewHit::TemplateMentionInsert(start, end, name) => {
-            let mut ctx = cell.borrow_mut();
-            if !ctx.subview_body_hwnd.is_null() {
-                let token = format!("{{{{{name}}}}}");
-                crate::rich_edit::replace_range(ctx.subview_body_hwnd, start, end, &token);
-                let body = crate::popup_chrome::read_window_text(ctx.subview_body_hwnd)
-                    .replace("\r\n", "\n");
-                let dark = ctx.dark;
-                let fg = ctx.palette.fg;
-                let accent = ctx.palette.accent;
-                crate::rich_edit::apply_template_chip_colors(
-                    ctx.subview_body_hwnd,
-                    &body,
-                    dark,
-                    crate::render::Palette::field_bg(dark),
-                    fg,
-                    accent,
-                );
-                unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(
-                        ctx.subview_body_hwnd,
-                    );
-                }
                 if let Route::TemplateEditor(tf) = ctx.view_stack.current_mut() {
                     tf.body = body;
                     tf.error = None;
@@ -3537,32 +3553,6 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                 }
                 ctx.invalidate();
             }
-        }
-        SubViewHit::FindToggleRegex => {
-            let mut ctx = cell.borrow_mut();
-            if let Route::FindReplace(fr) = ctx.view_stack.current_mut() {
-                fr.use_regex = !fr.use_regex;
-                fr.error = None;
-            }
-            ctx.invalidate();
-        }
-        SubViewHit::FindApply => {
-            let mut ctx = cell.borrow_mut();
-            let find = crate::popup_chrome::read_window_text(ctx.subview_title_hwnd);
-            let repl = crate::popup_chrome::read_window_text(ctx.subview_body_hwnd);
-            let use_regex = match ctx.view_stack.current() {
-                Route::FindReplace(fr) => fr.use_regex,
-                _ => false,
-            };
-            if find.is_empty() {
-                if let Route::FindReplace(fr) = ctx.view_stack.current_mut() {
-                    fr.error = Some("Enter text or pattern to find".to_owned());
-                }
-                ctx.invalidate();
-                return;
-            }
-            let _ = ctx.pop_route();
-            ctx.apply_find_replace(&find, &repl, use_regex);
         }
         SubViewHit::OcrTrimClean => {
             let mut ctx = cell.borrow_mut();
@@ -4980,6 +4970,33 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
         }
         SubViewHit::SettingsSelectOcrEngine => {
             show_ocr_engine_menu_reentrant_safe(cell, None);
+        }
+        SubViewHit::SettingsFfmpegAddon => {
+            let mut ctx = cell.borrow_mut();
+            if ctx.ffmpeg_installing {
+                ctx.cancel_ffmpeg_addon_install_ui();
+            } else if ctx.settings_cache.ffmpeg_managed_installed {
+                if let Some(client) = ctx.client.as_mut() {
+                    match client.remove_ffmpeg_addon() {
+                        Ok((avail, managed, bytes)) => {
+                            ctx.ffmpeg_available = Some(avail);
+                            ctx.settings_cache.ffmpeg_managed_installed = managed;
+                            ctx.settings_cache.ffmpeg_disk_bytes = bytes;
+                            ctx.state.notice = Some("FFmpeg add-on removed".to_owned());
+                        }
+                        Err(_) => {
+                            ctx.state.notice = Some("Could not remove FFmpeg add-on".to_owned());
+                        }
+                    }
+                }
+                ctx.invalidate();
+            } else if ctx.ffmpeg_available == Some(true) {
+                ctx.state.notice =
+                    Some("Using system FFmpeg from PATH — nothing to install".to_owned());
+                ctx.invalidate();
+            } else {
+                ctx.start_ffmpeg_addon_install_ui();
+            }
         }
         SubViewHit::SettingsCycleImgDim => {
             let presets = clipvaz_core::image_dib::IMAGE_RESIZE_PRESETS;

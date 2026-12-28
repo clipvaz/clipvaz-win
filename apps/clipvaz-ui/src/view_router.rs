@@ -11,7 +11,6 @@ pub enum Route {
     MainList,
     QrView(QrViewState),
     TemplateEditor(TemplateFormState),
-    FindReplace(FindReplaceState),
     OcrView(OcrViewState),
     PickView(PickViewState),
     SnipView(SnipViewState),
@@ -276,15 +275,6 @@ pub struct TemplateFormState {
     pub target_apps: Vec<String>,
     pub is_global: bool,
     pub focus_body: bool,
-    pub error: Option<String>,
-}
-
-/// State for in-window Find & Replace sub-view.
-#[derive(Debug, Clone)]
-pub struct FindReplaceState {
-    pub find: String,
-    pub replace: String,
-    pub use_regex: bool,
     pub error: Option<String>,
 }
 

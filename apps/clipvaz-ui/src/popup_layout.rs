@@ -315,6 +315,22 @@ pub struct TabBarRects {
     pub save: RECT,
 }
 
+/// Returns the active-session `Rename` button rect (compacts to icon-only below `300 DIP`).
+pub fn session_rename_rect(
+    width: i32,
+    margin: i32,
+    sec_top: i32,
+    dip: impl Fn(i32) -> i32,
+) -> RECT {
+    let btn_w = if width < dip(300) { dip(26) } else { dip(68) };
+    RECT {
+        left: width - margin - btn_w,
+        top: sec_top,
+        right: width - margin,
+        bottom: sec_top + dip(22),
+    }
+}
+
 impl TabBarRects {
     pub fn compute(
         width: i32,
@@ -324,9 +340,16 @@ impl TabBarRects {
         dip: impl Fn(i32) -> i32,
     ) -> Self {
         let h = dip(26);
-        let g = dip(3);
+        let ultra = width < dip(295);
         let compact = width < dip(360);
-        let save_w = if compact { dip(44) } else { dip(48) };
+        let g = if compact { dip(2) } else { dip(3) };
+        let save_w = if ultra {
+            dip(38)
+        } else if compact {
+            dip(42)
+        } else {
+            dip(48)
+        };
         let save = RECT {
             left: width - margin - save_w,
             top: sec_top,
@@ -336,14 +359,23 @@ impl TabBarRects {
         let pinned = RECT {
             left: margin,
             top: sec_top,
-            right: margin + dip(if compact { 26 } else { 28 }),
+            right: margin
+                + dip(if ultra {
+                    22
+                } else if compact {
+                    24
+                } else {
+                    28
+                }),
             bottom: sec_top + h,
         };
-        let history_w = match (active_filter.is_some(), compact) {
-            (true, true) => dip(96),
-            (true, false) => dip(124),
-            (false, true) => dip(72),
-            (false, false) => dip(84),
+        let history_w = match (active_filter.is_some(), ultra, compact) {
+            (true, true, _) => dip(68),
+            (true, false, true) => dip(76),
+            (true, false, false) => dip(124),
+            (false, true, _) => dip(52),
+            (false, false, true) => dip(64),
+            (false, false, false) => dip(84),
         };
         let history = RECT {
             left: pinned.right + g,
@@ -357,7 +389,13 @@ impl TabBarRects {
             right: history.right,
             bottom: sec_top + h,
         });
-        let sessions_w = if compact { dip(56) } else { dip(68) };
+        let sessions_w = if ultra {
+            dip(42)
+        } else if compact {
+            dip(48)
+        } else {
+            dip(68)
+        };
         let sessions = RECT {
             left: history.right + g,
             top: sec_top,
@@ -365,7 +403,13 @@ impl TabBarRects {
             bottom: sec_top + h,
         };
         let max_tpl_right = save.left - dip(6);
-        let tpl_w = if compact { dip(64) } else { dip(78) };
+        let tpl_w = if ultra {
+            dip(46)
+        } else if compact {
+            dip(64)
+        } else {
+            dip(78)
+        };
         let templates = RECT {
             left: sessions.right + g,
             top: sec_top,
@@ -416,7 +460,10 @@ pub struct CategoryBarParams {
 pub struct CategoryBarLayout {
     pub chips_clip: RECT,
     pub chips: Vec<CategoryChipRect>,
+    pub scroll_left_rect: Option<RECT>,
+    pub scroll_right_rect: Option<RECT>,
     pub clear_rect: RECT,
+    pub scroll_x: i32,
     pub max_scroll_px: i32,
 }
 
@@ -425,7 +472,7 @@ impl CategoryBarLayout {
         let bar_h = dip(CATEGORY_BAR_HEIGHT_DIP);
         let pill_h = dip(20);
         let pill_top = p.top + (bar_h - pill_h) / 2;
-        let gap = dip(4);
+        let gap = dip(5);
         let clear_w = dip(20);
         let clear_rect = RECT {
             left: p.width - p.margin - clear_w,
@@ -449,10 +496,9 @@ impl CategoryBarLayout {
             }
         }
 
-        let mut chips = Vec::with_capacity(entries.len());
-        let mut cursor_x = p.margin - p.scroll_x;
         let mut total_w = 0i32;
-        for entry in entries {
+        let mut widths = Vec::with_capacity(entries.len());
+        for &entry in &entries {
             let label = match entry {
                 None => {
                     if p.is_id {
@@ -471,8 +517,19 @@ impl CategoryBarLayout {
             } else {
                 1
             };
+            // Generous horizontal padding so labels like "Color 2" never hug the pill border.
             let char_w = dip(6);
-            let pill_w = dip(16) + (label.len() as i32) * char_w + dip(5) + digits * dip(6);
+            let pill_w = dip(22) + (label.len() as i32) * char_w + dip(5) + digits * dip(6);
+            widths.push(pill_w);
+            total_w += pill_w + gap;
+        }
+        let avail_w = (chips_clip.right - chips_clip.left).max(1);
+        let max_scroll_px = (total_w - gap - avail_w).max(0);
+        let clamped_scroll = p.scroll_x.clamp(0, max_scroll_px);
+
+        let mut chips = Vec::with_capacity(entries.len());
+        let mut cursor_x = p.margin - clamped_scroll;
+        for (entry, pill_w) in entries.into_iter().zip(widths) {
             let rect = RECT {
                 left: cursor_x,
                 top: pill_top,
@@ -484,27 +541,59 @@ impl CategoryBarLayout {
                 rect,
             });
             cursor_x += pill_w + gap;
-            total_w += pill_w + gap;
         }
-        let avail_w = (chips_clip.right - chips_clip.left).max(1);
-        let max_scroll_px = (total_w - gap - avail_w).max(0);
+
+        let chev_w = dip(18);
+        let scroll_left_rect = (clamped_scroll > 0).then_some(RECT {
+            left: chips_clip.left,
+            top: pill_top,
+            right: chips_clip.left + chev_w,
+            bottom: pill_top + pill_h,
+        });
+        let scroll_right_rect = (clamped_scroll < max_scroll_px).then_some(RECT {
+            left: (chips_clip.right - chev_w).max(chips_clip.left),
+            top: pill_top,
+            right: chips_clip.right,
+            bottom: pill_top + pill_h,
+        });
+
         Self {
             chips_clip,
             chips,
+            scroll_left_rect,
+            scroll_right_rect,
             clear_rect,
+            scroll_x: clamped_scroll,
             max_scroll_px,
         }
+    }
+
+    /// Returns the horizontal scroll offset needed so `filter`'s pill stays cleanly inside `chips_clip`.
+    pub fn scroll_into_view(&self, filter: Option<ClipKindFilter>, pad_px: i32) -> i32 {
+        let Some(chip) = self.chips.iter().find(|c| c.filter == filter) else {
+            return self.scroll_x;
+        };
+        let min_x = self.chips_clip.left + pad_px;
+        let max_x = (self.chips_clip.right - pad_px).max(min_x);
+        let mut next = self.scroll_x;
+        if chip.rect.left < min_x {
+            next -= min_x - chip.rect.left;
+        } else if chip.rect.right > max_x {
+            next += chip.rect.right - max_x;
+        }
+        next.clamp(0, self.max_scroll_px)
     }
 }
 
 /// Action rects (`Paste ›` text hint and `•••` button) on the right side of an active/hovered row.
-/// Reserves space for the slot badge only when `ctrl_held` is true.
+/// Compacts to chevron-only on narrow rows (`< 320 DIP`, e.g., Mini Mode) to preserve title width.
 pub fn row_action_rects(row_rect: RECT, ctrl_held: bool, dip: impl Fn(i32) -> i32) -> (RECT, RECT) {
     let btn_h = dip(22);
     let cy = (row_rect.top + row_rect.bottom) / 2;
     let top = cy - btn_h / 2;
     let more_w = dip(24);
-    let paste_w = dip(48);
+    let compact = (row_rect.right - row_rect.left) < dip(320);
+    let paste_w = if compact { dip(20) } else { dip(48) };
     let right_edge = row_rect.right - dip(if ctrl_held { 22 } else { 8 });
     let more = RECT {
         left: right_edge - more_w,
@@ -798,6 +887,29 @@ mod tests {
             tabs.templates.right,
             tabs.save.left
         );
+        let mini = TabBarRects::compute(300, 12, 40, Some(ClipKindFilter::Image), |v| v);
+        assert!(
+            mini.templates.right + 6 <= mini.save.left,
+            "mini templates.right ({}) collided with save.left ({})",
+            mini.templates.right,
+            mini.save.left
+        );
+        assert!(
+            mini.templates.right - mini.templates.left >= 60,
+            "mini templates width ({}) too narrow when filtered",
+            mini.templates.right - mini.templates.left
+        );
+        // Ultra-compact minimum Mini Mode resize width (260 DIP).
+        let ultra = TabBarRects::compute(260, 12, 40, Some(ClipKindFilter::Image), |v| v);
+        assert!(ultra.templates.right + 6 <= ultra.save.left);
+        assert!(ultra.templates.right - ultra.templates.left >= 24);
+        assert!(ultra.pinned.right < ultra.history.left);
+        assert!(ultra.history.right < ultra.sessions.left);
+        assert!(ultra.sessions.right < ultra.templates.left);
+        let ren_narrow = session_rename_rect(260, 12, 40, |v| v);
+        assert_eq!(ren_narrow.right - ren_narrow.left, 26);
+        let ren_wide = session_rename_rect(420, 14, 40, |v| v);
+        assert_eq!(ren_wide.right - ren_wide.left, 68);
     }
 
     #[test]
@@ -871,6 +983,48 @@ mod tests {
         // All + 6 non-zero categories (Text, Images, Code, Docs, Color, Contacts) = 7 pills; all 0-count omitted.
         assert_eq!(cat.chips.len(), 7);
         assert!(cat.chips_clip.right < cat.clear_rect.left);
+        assert!(cat.scroll_left_rect.is_none());
+        assert!(cat.scroll_right_rect.is_some());
+
+        let scrolled_cat = CategoryBarLayout::compute(
+            CategoryBarParams {
+                width: 300,
+                margin: 12,
+                top: 70,
+                counts: CategoryCounts {
+                    total: 10,
+                    text: 4,
+                    image: 2,
+                    url: 1,
+                    code: 1,
+                    file: 1,
+                    docs: 0,
+                    color: 1,
+                    table: 0,
+                    numbers: 0,
+                    contacts: 0,
+                },
+                active_filter: Some(ClipKindFilter::Color),
+                is_id: false,
+                scroll_x: 9999,
+            },
+            |v| v,
+        );
+        assert_eq!(scrolled_cat.scroll_x, scrolled_cat.max_scroll_px);
+        assert!(scrolled_cat.scroll_left_rect.is_some());
+        assert!(scrolled_cat.scroll_right_rect.is_none());
+        let target_sc = scrolled_cat.scroll_into_view(None, 20);
+        assert_eq!(target_sc, 0);
+
+        let mini_row = RECT {
+            left: 8,
+            top: 100,
+            right: 292,
+            bottom: 146,
+        };
+        let (mini_paste, mini_more) = row_action_rects(mini_row, false, |v| v);
+        assert!(mini_paste.right - mini_paste.left <= 24);
+        assert!(mini_paste.right < mini_more.left);
 
         let row = RECT {
             left: 8,

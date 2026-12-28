@@ -1518,6 +1518,182 @@ fn tz_abbrev_offset_mins(tz: &str) -> Option<i32> {
     }
 }
 
+/// Options for bounded inline Find & Replace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+}
+
+/// Matched range in both UTF-8 bytes and UTF-16 code units (for Win32 `RICHEDIT50W` `EM_EXSETSEL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub utf16_start: usize,
+    pub utf16_end: usize,
+}
+
+const MAX_FIND_TEXT_BYTES: usize = 256 * 1024;
+const MAX_FIND_MATCHES: usize = 10_000;
+
+/// Finds all non-overlapping matches for `pattern` inside `text` (bounded against ReDoS and huge inputs).
+/// Returns an empty `Vec` if `pattern` is empty.
+pub fn find_matches(
+    text: &str,
+    pattern: &str,
+    opts: FindOptions,
+) -> Result<Vec<MatchSpan>, &'static str> {
+    if pattern.is_empty() {
+        return Ok(Vec::new());
+    }
+    if text.len() > MAX_FIND_TEXT_BYTES {
+        return Err("Text exceeds 256 KiB search limit");
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut byte_offs = Vec::with_capacity(chars.len() + 1);
+    let mut u16_offs = Vec::with_capacity(chars.len() + 1);
+    let mut b = 0usize;
+    let mut u = 0usize;
+    for &c in &chars {
+        byte_offs.push(b);
+        u16_offs.push(u);
+        b += c.len_utf8();
+        u += c.len_utf16();
+    }
+    byte_offs.push(b);
+    u16_offs.push(u);
+
+    let mut spans = Vec::new();
+    if !opts.use_regex {
+        let pat_chars: Vec<char> = pattern.chars().collect();
+        if pat_chars.is_empty() {
+            return Ok(spans);
+        }
+        let pat_lower: Vec<char> = if opts.case_sensitive {
+            Vec::new()
+        } else {
+            pat_chars.iter().flat_map(|c| c.to_lowercase()).collect()
+        };
+        let mut i = 0usize;
+        while i + pat_chars.len() <= chars.len() {
+            let matched = if opts.case_sensitive {
+                chars[i..i + pat_chars.len()] == pat_chars[..]
+            } else {
+                let mut end = i;
+                let mut p_idx = 0usize;
+                while end < chars.len() && p_idx < pat_lower.len() {
+                    let mut ok = true;
+                    for lc in chars[end].to_lowercase() {
+                        if pat_lower.get(p_idx) != Some(&lc) {
+                            ok = false;
+                            break;
+                        }
+                        p_idx += 1;
+                    }
+                    if !ok {
+                        break;
+                    }
+                    end += 1;
+                }
+                p_idx == pat_lower.len() && end > i
+            };
+            if matched {
+                let end = if opts.case_sensitive {
+                    i + pat_chars.len()
+                } else {
+                    let mut e = i;
+                    let mut p_idx = 0usize;
+                    while e < chars.len() && p_idx < pat_lower.len() {
+                        p_idx += chars[e].to_lowercase().count();
+                        e += 1;
+                    }
+                    e
+                };
+                spans.push(MatchSpan {
+                    byte_start: byte_offs[i],
+                    byte_end: byte_offs[end],
+                    utf16_start: u16_offs[i],
+                    utf16_end: u16_offs[end],
+                });
+                if spans.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        return Ok(spans);
+    }
+
+    let atoms = parse_simple_regex(pattern)?;
+    let mut i = 0usize;
+    let mut budget = 100_000usize;
+    while i < chars.len() {
+        if let Some(end) = match_atoms_at(&atoms, &chars, i, opts.case_sensitive, &mut budget)
+            && end > i
+        {
+            spans.push(MatchSpan {
+                byte_start: byte_offs[i],
+                byte_end: byte_offs[end],
+                utf16_start: u16_offs[i],
+                utf16_end: u16_offs[end],
+            });
+            if spans.len() >= MAX_FIND_MATCHES {
+                break;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(spans)
+}
+
+/// Replaces a single matched span inside `text`.
+pub fn replace_single(text: &str, span: MatchSpan, replacement: &str) -> String {
+    if span.byte_start > span.byte_end
+        || span.byte_end > text.len()
+        || !text.is_char_boundary(span.byte_start)
+        || !text.is_char_boundary(span.byte_end)
+    {
+        return text.to_owned();
+    }
+    let mut out =
+        String::with_capacity(text.len() - (span.byte_end - span.byte_start) + replacement.len());
+    out.push_str(&text[..span.byte_start]);
+    out.push_str(replacement);
+    out.push_str(&text[span.byte_end..]);
+    out
+}
+
+/// Performs bounded Find & Replace using `opts`. Returns `(new_text, replacement_count)`.
+pub fn find_and_replace_opts(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    opts: FindOptions,
+) -> Result<(String, usize), &'static str> {
+    if pattern.is_empty() {
+        return Err("Find pattern cannot be empty");
+    }
+    let spans = find_matches(text, pattern, opts)?;
+    if spans.is_empty() {
+        return Ok((text.to_owned(), 0));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for sp in &spans {
+        out.push_str(&text[last..sp.byte_start]);
+        out.push_str(replacement);
+        last = sp.byte_end;
+    }
+    out.push_str(&text[last..]);
+    Ok((out, spans.len()))
+}
+
 /// Performs bounded Find & Replace (Plain or lightweight Regex: `.`, `\d`, `\w`, `\s`, `*`, `+`, `?`, `[a-z]`).
 /// Returns `(new_text, replacement_count)`. Strictly bounded to prevent ReDoS.
 pub fn find_and_replace(
@@ -1526,39 +1702,15 @@ pub fn find_and_replace(
     replacement: &str,
     use_regex: bool,
 ) -> Result<(String, usize), &'static str> {
-    if pattern.is_empty() {
-        return Err("Find pattern cannot be empty");
-    }
-    if text.len() > 256 * 1024 {
-        return Err("Text exceeds 256 KiB inline replace limit");
-    }
-    if !use_regex {
-        let count = text.matches(pattern).count();
-        if count == 0 {
-            return Ok((text.to_owned(), 0));
-        }
-        return Ok((text.replace(pattern, replacement), count));
-    }
-
-    let atoms = parse_simple_regex(pattern)?;
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    let mut count = 0usize;
-    let mut budget = 100_000usize;
-    while i < chars.len() {
-        if let Some(end) = match_atoms_at(&atoms, &chars, i, &mut budget)
-            && end > i
-        {
-            out.push_str(replacement);
-            i = end;
-            count += 1;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    Ok((out, count))
+    find_and_replace_opts(
+        text,
+        pattern,
+        replacement,
+        FindOptions {
+            case_sensitive: true,
+            use_regex,
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -1666,15 +1818,23 @@ fn parse_simple_regex(pat: &str) -> Result<Vec<RxAtom>, &'static str> {
     Ok(atoms)
 }
 
-fn class_matches(class: &RxClass, ch: char) -> bool {
+fn char_eq(a: char, b: char, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+fn class_matches(class: &RxClass, ch: char, case_sensitive: bool) -> bool {
     match class {
         RxClass::Any => ch != '\n',
-        RxClass::Lit(c) => *c == ch,
+        RxClass::Lit(c) => char_eq(*c, ch, case_sensitive),
         RxClass::Digit => ch.is_ascii_digit(),
         RxClass::Word => ch.is_ascii_alphanumeric() || ch == '_',
         RxClass::Space => ch.is_whitespace(),
         RxClass::Set { negated, chars } => {
-            let found = chars.contains(&ch);
+            let found = chars.iter().any(|&c| char_eq(c, ch, case_sensitive));
             if *negated { !found } else { found }
         }
     }
@@ -1684,6 +1844,7 @@ fn match_atoms_at(
     atoms: &[RxAtom],
     chars: &[char],
     pos: usize,
+    case_sensitive: bool,
     budget: &mut usize,
 ) -> Option<usize> {
     if *budget == 0 {
@@ -1696,20 +1857,20 @@ fn match_atoms_at(
     match first.quant {
         RxQuant::One => {
             let ch = *chars.get(pos)?;
-            if class_matches(&first.class, ch) {
-                match_atoms_at(rest, chars, pos + 1, budget)
+            if class_matches(&first.class, ch, case_sensitive) {
+                match_atoms_at(rest, chars, pos + 1, case_sensitive, budget)
             } else {
                 None
             }
         }
         RxQuant::ZeroOrOne => {
             if let Some(&ch) = chars.get(pos)
-                && class_matches(&first.class, ch)
-                && let Some(end) = match_atoms_at(rest, chars, pos + 1, budget)
+                && class_matches(&first.class, ch, case_sensitive)
+                && let Some(end) = match_atoms_at(rest, chars, pos + 1, case_sensitive, budget)
             {
                 return Some(end);
             }
-            match_atoms_at(rest, chars, pos, budget)
+            match_atoms_at(rest, chars, pos, case_sensitive, budget)
         }
         RxQuant::ZeroOrMore | RxQuant::OneOrMore => {
             let min = if matches!(first.quant, RxQuant::OneOrMore) {
@@ -1718,14 +1879,16 @@ fn match_atoms_at(
                 0
             };
             let mut max_end = pos;
-            while max_end < chars.len() && class_matches(&first.class, chars[max_end]) {
+            while max_end < chars.len()
+                && class_matches(&first.class, chars[max_end], case_sensitive)
+            {
                 max_end += 1;
             }
             if max_end - pos < min {
                 return None;
             }
             for try_end in (pos + min..=max_end).rev() {
-                if let Some(end) = match_atoms_at(rest, chars, try_end, budget) {
+                if let Some(end) = match_atoms_at(rest, chars, try_end, case_sensitive, budget) {
                     return Some(end);
                 }
             }
@@ -1846,6 +2009,60 @@ mod tests {
         assert_eq!((plain.as_str(), n1), ("baz bar baz", 2));
         let (rx, n2) = find_and_replace("id=123, id=456", r"\d+", "XXX", true).unwrap();
         assert_eq!((rx.as_str(), n2), ("id=XXX, id=XXX", 2));
+    }
+
+    #[test]
+    fn find_matches_supports_case_options_utf16_emoji_and_single_replace() {
+        let txt = "Hi 👋 hi HI";
+        let ci = find_matches(
+            txt,
+            "hi",
+            FindOptions {
+                case_sensitive: false,
+                use_regex: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ci.len(), 3);
+        assert_eq!((ci[0].utf16_start, ci[0].utf16_end), (0, 2));
+        // 👋 is 2 UTF-16 code units, so the second "hi" starts at UTF-16 index 6.
+        assert_eq!((ci[1].utf16_start, ci[1].utf16_end), (6, 8));
+        assert_eq!(replace_single(txt, ci[1], "HEY"), "Hi 👋 HEY HI");
+
+        let cs = find_matches(
+            txt,
+            "hi",
+            FindOptions {
+                case_sensitive: true,
+                use_regex: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].utf16_start, 6);
+
+        let rx_ci = find_matches(
+            "Foo bar FOO",
+            "foo",
+            FindOptions {
+                case_sensitive: false,
+                use_regex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rx_ci.len(), 2);
+
+        assert!(
+            find_matches(
+                "abc",
+                "[z-a]",
+                FindOptions {
+                    case_sensitive: false,
+                    use_regex: true,
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

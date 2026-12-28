@@ -38,6 +38,7 @@ pub enum TemplateToken {
     Var(String),
     VarDefault { name: String, default: String },
     Choice { name: String, options: Vec<String> },
+    MultiChoice { name: String, options: Vec<String> },
 }
 
 /// Interactive prompt metadata extracted from a parsed template body.
@@ -46,6 +47,8 @@ pub struct TemplateFieldSpec {
     pub name: String,
     pub default: Option<String>,
     pub options: Vec<String>,
+    /// `true` when defined with `{{name+a+b+c}}` (multi-select, joined with `", "`).
+    pub multi: bool,
 }
 
 /// Maximum selectable options allowed inside `{{field|A|B|...}}`.
@@ -261,10 +264,38 @@ pub fn resolve_template_mentions(body: &str, caret_utf16: usize) -> Option<Menti
             }
         }
     }
+    // Offer explicit custom-variable creation options when `needle` is a valid identifier
+    // that doesn't exactly match an existing built-in or template variable.
+    let is_new_var = !needle.is_empty()
+        && is_valid_var_name(&needle)
+        && !items.iter().any(|i| i.name.eq_ignore_ascii_case(&needle));
+    if is_new_var {
+        items.push(MentionItem {
+            name: needle.clone(),
+            token: format!("{{{{{needle}}}}}"),
+            icon: "\u{E710}",
+            description: format!("Add variable \"{needle}\" (single input)"),
+            is_builtin: false,
+        });
+        items.push(MentionItem {
+            name: format!("{needle}|choice"),
+            token: format!("{{{{{needle}|Option A|Option B}}}}"),
+            icon: "\u{E762}",
+            description: format!("Add \"{needle}\" as single choice (a|b|c)"),
+            is_builtin: false,
+        });
+        items.push(MentionItem {
+            name: format!("{needle}+multi"),
+            token: format!("{{{{{needle}+Item A+Item B}}}}"),
+            icon: "\u{E73A}",
+            description: format!("Add \"{needle}\" as multi-select (a+b+c)"),
+            is_builtin: false,
+        });
+    }
     if items.is_empty() {
         return None;
     }
-    items.truncate(7);
+    items.truncate(8);
     Some(MentionMatch {
         start_utf16,
         end_utf16,
@@ -449,6 +480,35 @@ pub fn parse_template(body: &str) -> Result<ParsedTemplate, TemplateError> {
                             name: var_name.to_owned(),
                             options,
                         });
+                    } else if let Some((var_name, opts_raw)) = name.split_once('+') {
+                        if !is_valid_var_name(var_name) {
+                            return Err(TemplateError::InvalidPlaceholderName);
+                        }
+                        let mut options = Vec::new();
+                        for part in opts_raw.split('+') {
+                            let opt = part.trim();
+                            if opt.is_empty()
+                                || opt.len() > MAX_FIELD_OPTION_BYTES
+                                || opt.contains(['\0', '\r', '\n'])
+                                || options.iter().any(|o: &String| o == opt)
+                            {
+                                return Err(TemplateError::MalformedPlaceholder);
+                            }
+                            options.push(opt.to_owned());
+                            if options.len() > MAX_CHOICE_OPTIONS {
+                                return Err(TemplateError::MalformedPlaceholder);
+                            }
+                        }
+                        if options.len() < 2 {
+                            return Err(TemplateError::MalformedPlaceholder);
+                        }
+                        if !variables.iter().any(|v| v == var_name) {
+                            variables.push(var_name.to_owned());
+                        }
+                        tokens.push(TemplateToken::MultiChoice {
+                            name: var_name.to_owned(),
+                            options,
+                        });
                     } else if let Some((var_name, def_raw)) = name.split_once('=') {
                         if !is_valid_var_name(var_name) {
                             return Err(TemplateError::InvalidPlaceholderName);
@@ -506,6 +566,7 @@ impl ParsedTemplate {
                             name: name.clone(),
                             default: None,
                             options: Vec::new(),
+                            multi: false,
                         });
                     }
                 }
@@ -519,6 +580,7 @@ impl ParsedTemplate {
                             name: name.clone(),
                             default: (!default.is_empty()).then(|| default.clone()),
                             options: Vec::new(),
+                            multi: false,
                         });
                     }
                 }
@@ -532,6 +594,22 @@ impl ParsedTemplate {
                             name: name.clone(),
                             default: options.first().cloned(),
                             options: options.clone(),
+                            multi: false,
+                        });
+                    }
+                }
+                TemplateToken::MultiChoice { name, options } => {
+                    if let Some(existing) = out.iter_mut().find(|f| &f.name == name) {
+                        if existing.options.is_empty() {
+                            existing.options = options.clone();
+                            existing.multi = true;
+                        }
+                    } else {
+                        out.push(TemplateFieldSpec {
+                            name: name.clone(),
+                            default: options.first().cloned(),
+                            options: options.clone(),
+                            multi: true,
                         });
                     }
                 }
@@ -605,7 +683,8 @@ pub fn render_template_with_ctx(
                 }
                 push_bounded(&mut out, val)?;
             }
-            TemplateToken::Choice { name, options } => {
+            TemplateToken::Choice { name, options }
+            | TemplateToken::MultiChoice { name, options } => {
                 let val = values
                     .iter()
                     .find(|(k, _)| k == name)
@@ -1016,5 +1095,33 @@ mod tests {
             parse_template("{{status|A|A}}"),
             Err(TemplateError::MalformedPlaceholder)
         );
+    }
+
+    #[test]
+    fn parses_multi_choice_and_offers_add_variable_mention() {
+        let parsed = parse_template("Tags: {{tags+React+Rust+SQL}}").expect("parse multi");
+        let specs = parsed.field_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "tags");
+        assert!(specs[0].multi);
+        assert_eq!(specs[0].options, vec!["React", "Rust", "SQL"]);
+
+        let rendered = render_template(
+            &parsed,
+            "2026-12-28",
+            "07:20",
+            None,
+            &[("tags".to_owned(), "React, Rust".to_owned())],
+        )
+        .expect("render multi");
+        assert_eq!(rendered, "Tags: React, Rust");
+
+        let m = resolve_template_mentions("Hi @customer", 12).expect("mention match");
+        assert!(
+            m.items.iter().any(|i| i.token == "{{customer}}"
+                && i.description.contains("Add variable \"customer\""))
+        );
+        assert!(m.items.iter().any(|i| i.token.contains("|Option A|")));
+        assert!(m.items.iter().any(|i| i.token.contains("+Item A+")));
     }
 }

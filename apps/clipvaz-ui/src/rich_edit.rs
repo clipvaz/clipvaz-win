@@ -33,20 +33,6 @@ const CFE_BOLD: u32 = 0x0000_0001;
 const CFE_AUTOBACKCOLOR: u32 = 0x0400_0000;
 const CFE_AUTOCOLOR: u32 = 0x4000_0000;
 
-/// Built-in variable suggestions shown in the Template Editor inline mention dropdown (`@` or `{{`).
-pub const TEMPLATE_MENTION_VARS: &[(&str, &str)] = &[
-    ("date", "Current date"),
-    ("time", "Current time"),
-    ("datetime", "Date & time"),
-    ("day", "Weekday name"),
-    ("iso", "ISO-8601 timestamp"),
-    ("unix", "Unix epoch seconds"),
-    ("uuid", "Random UUID"),
-    ("clip", "Current clipboard"),
-    ("user", "User name"),
-    ("name", "Custom field"),
-];
-
 /// Cap live syntax highlighting so giant clips never stutter while typing.
 pub const MAX_HIGHLIGHT_CHARS: usize = 8_000;
 
@@ -327,65 +313,6 @@ pub fn atomic_chip_delete_range(
     None
 }
 
-/// Detects an active `@prefix` or `{{prefix` mention trigger immediately before `caret_u16`.
-/// Returns `(trigger_start_u16, lowercase_filter_prefix)`.
-pub fn detect_template_mention(text: &str, caret_u16: i32) -> Option<(i32, String)> {
-    let normalized = text.replace("\r\n", "\n");
-    let target = caret_u16.max(0) as usize;
-    let mut byte_idx = 0usize;
-    let mut u16_idx = 0usize;
-    for ch in normalized.chars() {
-        if u16_idx >= target {
-            break;
-        }
-        u16_idx += ch.len_utf16();
-        byte_idx += ch.len_utf8();
-    }
-    let before = &normalized[..byte_idx];
-    if let Some(pos) = before.rfind("{{") {
-        let frag = &before[pos + 2..];
-        if frag.len() <= 24
-            && !frag.contains("}}")
-            && frag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            let start_u16 = before[..pos].encode_utf16().count() as i32;
-            return Some((start_u16, frag.to_ascii_lowercase()));
-        }
-    }
-    if let Some(pos) = before.rfind('@') {
-        let prev_ok = pos == 0
-            || before[..pos]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_whitespace() || c == '(' || c == '[');
-        let frag = &before[pos + 1..];
-        if prev_ok
-            && frag.len() <= 24
-            && frag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            let start_u16 = before[..pos].encode_utf16().count() as i32;
-            return Some((start_u16, frag.to_ascii_lowercase()));
-        }
-    }
-    None
-}
-
-/// Returns filtered built-in variable suggestions matching `prefix`.
-pub fn filter_template_mentions(prefix: &str) -> Vec<(&'static str, &'static str)> {
-    if prefix.is_empty() {
-        return TEMPLATE_MENTION_VARS.to_vec();
-    }
-    TEMPLATE_MENTION_VARS
-        .iter()
-        .copied()
-        .filter(|(name, _)| name.starts_with(prefix))
-        .collect()
-}
-
 /// Reads current selection `(cp_min, cp_max)` from a `RICHEDIT50W` (or falls back via `EM_GETSEL`).
 pub fn get_selection(hwnd: HWND) -> (i32, i32) {
     if hwnd.is_null() {
@@ -515,20 +442,6 @@ mod tests {
         assert_eq!(atomic_chip_delete_range(s, 11, true), Some((3, 11)));
         assert_eq!(atomic_chip_delete_range(s, 3, false), Some((3, 11)));
         assert_eq!(atomic_chip_delete_range(s, 12, true), None);
-    }
-
-    #[test]
-    fn detect_template_mention_handles_at_and_braces() {
-        assert_eq!(
-            detect_template_mention("Hello @da", 9),
-            Some((6, "da".to_owned()))
-        );
-        assert_eq!(
-            detect_template_mention("Today {{ti", 10),
-            Some((6, "ti".to_owned()))
-        );
-        assert_eq!(detect_template_mention("email@example.com", 17), None);
-        assert_eq!(filter_template_mentions("da").len(), 3); // date, datetime, day
     }
 
     #[test]

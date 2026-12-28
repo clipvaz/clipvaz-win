@@ -4842,3 +4842,102 @@ fn e2e_backup_restore_media_and_ocr_addon_guards() {
     drop(client);
     h.stop_daemon();
 }
+
+#[test]
+fn e2e_ffmpeg_addon_lifecycle_and_replay_guard_over_named_pipe() {
+    let mut h = E2eHarness::new("ffmpeg_addon_lifecycle");
+    let addon_dir = h
+        .db_path
+        .parent()
+        .expect("db parent dir")
+        .join("ffmpeg-addon-isolated");
+    std::fs::create_dir_all(&addon_dir).unwrap();
+    let fake_exe = addon_dir.join("ffmpeg.exe");
+    std::fs::write(&fake_exe, b"MZfake-ffmpeg").unwrap();
+
+    // Start daemon with isolated CLIPVAZ_FFMPEG_ADDON_DIR so we never touch %LOCALAPPDATA%.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clipvaz-daemon"));
+    cmd.arg("--db")
+        .arg(&h.db_path)
+        .arg("--instance")
+        .arg(&h.instance_key)
+        .env("CLIPVAZ_FFMPEG_ADDON_DIR", &addon_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    h.daemon = Some(cmd.spawn().expect("spawn clipvaz-daemon"));
+    let mut client = PipeClient::connect_with_child(&h.instance_key, h.daemon.as_mut());
+    assert_eq!(client.send(Request::Ping).reply, Reply::Pong);
+
+    // 1. Poll starts Idle.
+    let Reply::AddonInstallStatus { status } = client.send(Request::PollFfmpegAddonInstall).reply
+    else {
+        panic!("expected AddonInstallStatus");
+    };
+    assert_eq!(status.preset, "ffmpeg_tier3");
+    assert_eq!(status.phase, clipvaz_protocol::AddonInstallPhase::Idle);
+
+    // 2. Probe sees managed fake ffmpeg.exe.
+    let Reply::FfmpegAvailability {
+        available,
+        managed_installed,
+        disk_bytes,
+    } = client.send(Request::ProbeFfmpegTier3).reply
+    else {
+        panic!("expected FfmpegAvailability");
+    };
+    assert!(available);
+    assert!(managed_installed);
+    assert!(disk_bytes > 0);
+
+    // 3. Install when already present completes immediately without network access.
+    let Reply::AddonInstallStatus { status } = client.send(Request::InstallFfmpegAddon).reply
+    else {
+        panic!("expected AddonInstallStatus");
+    };
+    assert_eq!(status.phase, clipvaz_protocol::AddonInstallPhase::Completed);
+
+    // 4. Cancel is idempotent and never errors.
+    assert!(matches!(
+        client.send(Request::CancelFfmpegAddonInstall).reply,
+        Reply::AddonInstallStatus { .. }
+    ));
+
+    // 5. RemoveFfmpegAddon rejects sequence 0 and deduplicates replay.
+    assert_eq!(
+        client
+            .send(Request::RemoveFfmpegAddon { sequence: 0 })
+            .reply,
+        Reply::Error {
+            code: WireErrorCode::Conflict
+        }
+    );
+    let seq = client.seq();
+    let Reply::FfmpegAvailability {
+        managed_installed,
+        disk_bytes,
+        ..
+    } = client
+        .send(Request::RemoveFfmpegAddon { sequence: seq })
+        .reply
+    else {
+        panic!("expected FfmpegAvailability after remove");
+    };
+    assert!(!managed_installed);
+    assert_eq!(disk_bytes, 0);
+    assert!(!fake_exe.exists());
+
+    // Replay with the same sequence returns cached status cleanly.
+    assert!(matches!(
+        client
+            .send(Request::RemoveFfmpegAddon { sequence: seq })
+            .reply,
+        Reply::FfmpegAvailability {
+            managed_installed: false,
+            ..
+        }
+    ));
+
+    drop(client);
+    h.stop_daemon();
+}
