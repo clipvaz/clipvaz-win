@@ -4236,18 +4236,17 @@ mod tests {
         fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("clipvaz-ipc-{tag}-{}-{id}.db", std::process::id()));
-            let _ = std::fs::remove_file(&path);
-            Self(path)
+            let dir =
+                std::env::temp_dir().join(format!("clipvaz-ipc-{tag}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp ipc test dir");
+            Self(dir.join("history.db"))
         }
     }
     impl Drop for TempDb {
         fn drop(&mut self) {
-            for ext in ["", "-wal", "-shm"] {
-                let mut p = self.0.as_os_str().to_os_string();
-                p.push(ext);
-                let _ = std::fs::remove_file(p);
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
     }
