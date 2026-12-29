@@ -4,7 +4,7 @@
 
 | Version | Platform | Status |
 |---|---|---|
-| `0.1.x` | Windows 11 x64 | Active Release Candidate (unsigned portable build) |
+| `0.1.x` | Windows 11 x64 | Active release (unsigned WiX v5 MSI & portable ZIP) |
 
 ## Reporting a Vulnerability
 
@@ -29,7 +29,16 @@ Include:
 - `PRAGMA secure_delete = ON` overwrites freed SQLite pages but does **not** guarantee physical erasure on SSDs, wear-leveling flash, or Windows backups/restore points.
 - SQLite text and metadata rely on Windows user-account ACLs rather than full-database encryption.
 - **LAN QR Share** serves ephemeral local `http://` traffic protected by a 128-bit random token (`180 s` TTL); avoid using it on untrusted public Wi-Fi.
-- Portable Release Candidate builds are currently **unsigned** (WiX MSI + Authenticode code signing pending).
+- Release binaries and WiX v5 MSI installers are currently **unsigned** (Authenticode code signing via SignPath Foundation pending).
+
+## Code Signing Policy
+
+Free code signing is planned via [SignPath.io](https://signpath.io/), using a certificate issued by the [SignPath Foundation](https://signpath.org/).
+
+- **Signed artifacts:** Official Windows x64 release binaries (`clipvaz-daemon.exe`, `clipvaz-ui.exe`) and the per-user MSI installer (`clipvaz-<version>-windows-x64.msi`) built exclusively by GitHub Actions on `clipvaz/clipvaz-win`.
+- **Committers & reviewers:** Repository maintainers (`@yusrilibnu`).
+- **Approvers:** Repository maintainers (`@yusrilibnu`) approve signing requests only for tagged releases matching passing CI builds.
+- **Privacy policy:** Clipvaz is local-first with zero telemetry, zero ads, zero analytics, and zero cloud accounts; clipboard capture starts `Disabled` until explicit user opt-in. See the in-app **Privacy Policy** (**Settings → Legal & About**) and `crates/clipvaz-core/src/legal.rs`.
 
 ## Dependency Audit Triage (`cargo audit`)
 
