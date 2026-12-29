@@ -11,14 +11,16 @@ use std::sync::OnceLock;
 
 use clipvaz_core::file_list::{
     FilePreviewCategory, MAX_FILE_SNIPPET_BYTES, classify_file_badge, classify_file_path,
-    format_file_size, is_animated_image_path, is_unc_network_path,
+    decode_bounded_text_preview, format_file_size, is_animated_image_path, is_unc_network_path,
 };
 use clipvaz_core::font_meta::{MAX_FONT_HEADER_BYTES, parse_font_family_name};
 use clipvaz_core::image_dib::{
     MAX_DIB_BYTES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_THUMB_HEIGHT, MAX_THUMB_WIDTH,
-    MIN_THUMB_DIM, ThumbnailBgra, parse_png_header,
+    MIN_THUMB_DIM, ThumbnailBgra, apply_exif_orientation_bgra, parse_png_header,
 };
-use clipvaz_core::zip_inspect::{MAX_ZIP_TAIL_BYTES, format_zip_preview_snippet, inspect_zip_tail};
+use clipvaz_core::zip_inspect::{
+    MAX_ZIP_TAIL_BYTES, ZipInspectError, format_zip_preview_snippet, inspect_zip_tail_detailed,
+};
 use image_webp::{ColorType as WebpColorType, WebPDecoder, WebPEncoder};
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromScan0, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI,
@@ -404,6 +406,13 @@ unsafe fn read_all_istream(stream: *mut c_void) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// `WINCODEC_ERR_INVALID_COLOR_CONTEXT` / bad color profile error in Windows WIC.
+const WINCODEC_ERR_BAD_COLOR_CONTEXT: HRESULT = 0x8898_2F72_u32 as HRESULT;
+
+const fn is_wic_color_context_error(hr: HRESULT) -> bool {
+    hr == WINCODEC_ERR_BAD_COLOR_CONTEXT
+}
+
 /// Native Windows 11 WIC (`IWICImagingFactory`) fallback decoder for `.avif`, `.heic`, `.heif`,
 /// and any OS-installed codec not supported by GDI+.
 fn decode_wic_bounded(bytes: &[u8], bound_w: u32, bound_h: u32) -> Option<ThumbnailBgra> {
@@ -540,21 +549,84 @@ fn decode_wic_bounded(bytes: &[u8], bound_w: u32, bound_h: u32) -> Option<Thumbn
                     ) -> HRESULT = std::mem::transmute(*src_vt.add(7));
                     let stride = dst_w * 4;
                     let mut bgra_premul = vec![0u8; (stride as usize) * (dst_h as usize)];
-                    if copy_pixels(
+                    let copy_hr = copy_pixels(
                         source_for_copy,
                         null(),
                         stride,
                         bgra_premul.len() as u32,
                         bgra_premul.as_mut_ptr(),
-                    ) >= 0
-                    {
-                        result = Some(ThumbnailBgra {
-                            width: dst_w,
-                            height: dst_h,
-                            orig_width: orig_w,
-                            orig_height: orig_h,
-                            bgra_premul,
-                        });
+                    );
+                    if copy_hr >= 0 {
+                        let orient = clipvaz_core::image_meta::detect_jpeg_exif_orientation(bytes)
+                            .unwrap_or(1);
+                        result = Some(apply_exif_orientation_bgra(
+                            ThumbnailBgra {
+                                width: dst_w,
+                                height: dst_h,
+                                orig_width: orig_w,
+                                orig_height: orig_h,
+                                bgra_premul,
+                            },
+                            orient,
+                        ));
+                    } else if is_wic_color_context_error(copy_hr) {
+                        // Retry directly from frame-level converter when scaler fails on ICC profile,
+                        // enforcing thumbnail bounds and EXIF orientation so oversized photos never bypass IPC limits.
+                        let conv_vt = *(converter as *const *const *const c_void);
+                        let direct_copy: unsafe extern "system" fn(
+                            *mut c_void,
+                            *const c_void,
+                            u32,
+                            u32,
+                            *mut u8,
+                        )
+                            -> HRESULT = std::mem::transmute(*conv_vt.add(7));
+                        let raw_stride = orig_w * 4;
+                        let mut raw_buf = vec![0u8; (raw_stride as usize) * (orig_h as usize)];
+                        if source_for_copy != converter
+                            && direct_copy(
+                                converter,
+                                null(),
+                                raw_stride,
+                                raw_buf.len() as u32,
+                                raw_buf.as_mut_ptr(),
+                            ) >= 0
+                        {
+                            let bounded = if orig_w > dst_w || orig_h > dst_h {
+                                let mut scaled = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+                                for dy in 0..dst_h {
+                                    let sy = ((u64::from(dy) * u64::from(orig_h))
+                                        / u64::from(dst_h))
+                                    .min(u64::from(orig_h - 1))
+                                        as usize;
+                                    for dx in 0..dst_w {
+                                        let sx = ((u64::from(dx) * u64::from(orig_w))
+                                            / u64::from(dst_w))
+                                        .min(u64::from(orig_w - 1))
+                                            as usize;
+                                        let si = (sy * orig_w as usize + sx) * 4;
+                                        let di = (dy as usize * dst_w as usize + dx as usize) * 4;
+                                        scaled[di..di + 4].copy_from_slice(&raw_buf[si..si + 4]);
+                                    }
+                                }
+                                scaled
+                            } else {
+                                raw_buf
+                            };
+                            let orient =
+                                clipvaz_core::image_meta::detect_jpeg_exif_orientation(bytes)
+                                    .unwrap_or(1);
+                            result = Some(apply_exif_orientation_bgra(
+                                ThumbnailBgra {
+                                    width: dst_w,
+                                    height: dst_h,
+                                    orig_width: orig_w,
+                                    orig_height: orig_h,
+                                    bgra_premul: bounded,
+                                },
+                                orient,
+                            ));
+                        }
                     }
                 }
             }
@@ -989,13 +1061,18 @@ fn decode_encoded_image_bounded(bytes: &[u8], bound_w: u32, bound_h: u32) -> Opt
         return None;
     }
 
-    Some(ThumbnailBgra {
+    let thumb = ThumbnailBgra {
         width: dst_w,
         height: dst_h,
         orig_width: orig_w,
         orig_height: orig_h,
         bgra_premul,
-    })
+    };
+    if let Some(orient) = clipvaz_core::image_meta::detect_jpeg_exif_orientation(bytes) {
+        Some(apply_exif_orientation_bgra(thumb, orient))
+    } else {
+        Some(thumb)
+    }
 }
 
 /// Reads a bounded image file from disk without holding a file lock and decodes its thumbnail.
@@ -1096,16 +1173,33 @@ pub fn build_file_preview(paths: &[String]) -> FilePreviewResult {
                 has_image_thumb: false,
                 missing_count: 0,
             },
-            FilePreviewCategory::Image => FilePreviewResult {
-                summary: format!("{name} · {size_str} · {badge}"),
-                snippet: None,
-                has_image_thumb: meta.len() > 0 && meta.len() <= MAX_DIB_BYTES as u64,
-                missing_count: 0,
-            },
-            FilePreviewCategory::TextCode => {
-                let snippet = read_bounded_text_snippet(p).unwrap_or_else(|| raw.clone());
+            FilePreviewCategory::Image => {
+                let lower = raw.to_ascii_lowercase();
+                let exif_suffix =
+                    if (lower.ends_with(".jpg") || lower.ends_with(".jpeg")) && meta.len() > 0 {
+                        read_jpeg_exif_line(p)
+                    } else {
+                        None
+                    };
+                let summary = match exif_suffix {
+                    Some(exif) => format!("{name} · {size_str} · {badge} · {exif}"),
+                    None => format!("{name} · {size_str} · {badge}"),
+                };
                 FilePreviewResult {
-                    summary: format!("{name} · {size_str} · {badge}"),
+                    summary,
+                    snippet: None,
+                    has_image_thumb: meta.len() > 0 && meta.len() <= MAX_DIB_BYTES as u64,
+                    missing_count: 0,
+                }
+            }
+            FilePreviewCategory::TextCode => {
+                let (snippet, summary_suffix) = match read_bounded_text_snippet(p, meta.len()) {
+                    Some(dec) if dec.truncated => (dec.text, " (0 ~ 8 KB)"),
+                    Some(dec) => (dec.text, ""),
+                    None => (raw.clone(), ""),
+                };
+                FilePreviewResult {
+                    summary: format!("{name} · {size_str} · {badge}{summary_suffix}"),
                     snippet: Some(snippet),
                     has_image_thumb: false,
                     missing_count: 0,
@@ -1113,7 +1207,7 @@ pub fn build_file_preview(paths: &[String]) -> FilePreviewResult {
             }
             FilePreviewCategory::Archive => {
                 let lower = raw.to_ascii_lowercase();
-                let zip_snippet = if lower.ends_with(".zip") || lower.ends_with(".epub") {
+                let zip_snippet = if clipvaz_core::zip_inspect::is_zip_container_ext(&lower) {
                     read_zip_preview_snippet(p, meta.len())
                 } else {
                     None
@@ -1159,20 +1253,42 @@ pub fn build_file_preview(paths: &[String]) -> FilePreviewResult {
             FilePreviewCategory::Document
             | FilePreviewCategory::Video
             | FilePreviewCategory::Model3D => {
-                let has_thumb = crate::shell_thumb::is_safe_local_shell_thumb_candidate(p);
+                let lower = raw.to_ascii_lowercase();
+                let has_thumb = crate::shell_thumb::is_safe_local_shell_thumb_candidate(p)
+                    || lower.ends_with(".pdn")
+                    || lower.ends_with(".kra")
+                    || lower.ends_with(".xmind");
+                let snippet = if lower.ends_with(".cer")
+                    || lower.ends_with(".crt")
+                    || lower.ends_with(".der")
+                {
+                    read_public_cert_snippet(p).unwrap_or_else(|| raw.clone())
+                } else if clipvaz_core::zip_inspect::is_zip_container_ext(&lower) {
+                    read_zip_preview_snippet(p, meta.len()).unwrap_or_else(|| raw.clone())
+                } else {
+                    raw.clone()
+                };
                 FilePreviewResult {
                     summary: format!("{name} · {size_str} · {badge}"),
-                    snippet: Some(raw.clone()),
+                    snippet: Some(snippet),
                     has_image_thumb: has_thumb,
                     missing_count: 0,
                 }
             }
-            FilePreviewCategory::Audio | FilePreviewCategory::Other => FilePreviewResult {
-                summary: format!("{name} · {size_str} · {badge}"),
-                snippet: Some(raw.clone()),
-                has_image_thumb: false,
-                missing_count: 0,
-            },
+            FilePreviewCategory::Audio | FilePreviewCategory::Other => {
+                let lower = raw.to_ascii_lowercase();
+                let snippet = if lower.ends_with(".url") {
+                    read_safe_url_shortcut_snippet(p).unwrap_or_else(|| raw.clone())
+                } else {
+                    raw.clone()
+                };
+                FilePreviewResult {
+                    summary: format!("{name} · {size_str} · {badge}"),
+                    snippet: Some(snippet),
+                    has_image_thumb: false,
+                    missing_count: 0,
+                }
+            }
         }
     } else {
         let mut total_bytes: u64 = 0;
@@ -1244,8 +1360,14 @@ fn read_zip_preview_snippet(path: &Path, file_len: u64) -> Option<String> {
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = vec![0u8; read_len];
     file.read_exact(&mut buf).ok()?;
-    let summary = inspect_zip_tail(&buf, file_len)?;
-    Some(format_zip_preview_snippet(&summary))
+    match inspect_zip_tail_detailed(&buf, file_len) {
+        Ok(summary) => Some(format_zip_preview_snippet(&summary)),
+        Err(ZipInspectError::Zip64OrLargeCentralDir) => Some(
+            "Archive directory exceeds 64 KB preview tail (ZIP64 or large archive) — press Enter to paste."
+                .to_owned(),
+        ),
+        Err(ZipInspectError::Invalid) => None,
+    }
 }
 
 fn read_font_family_from_path(path: &Path) -> Option<String> {
@@ -1257,21 +1379,16 @@ fn read_font_family_from_path(path: &Path) -> Option<String> {
     parse_font_family_name(&buf)
 }
 
-fn read_bounded_text_snippet(path: &Path) -> Option<String> {
+fn read_bounded_text_snippet(
+    path: &Path,
+    file_len: u64,
+) -> Option<clipvaz_core::file_list::DecodedTextSnippet> {
     let file = File::open(path).ok()?;
     let mut buf = Vec::with_capacity(MAX_FILE_SNIPPET_BYTES.min(4096));
     file.take(MAX_FILE_SNIPPET_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.is_empty() || buf.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    decode_bounded_text_preview(&buf, file_len)
 }
 
 /// Safely inspects a local SQLite database strictly in read-only mode (`SQLITE_OPEN_READ_ONLY` +
@@ -1374,8 +1491,197 @@ fn read_sqlite_preview_snippet(path: &Path) -> Option<String> {
     Some(out)
 }
 
-/// Reads Windows PE version metadata (`ProductName`, `FileVersion`, `CompanyName`, `FileDescription`)
-/// purely via `version.dll` without ever executing the binary.
+/// Reads a bounded JPEG header (`<= 64 KiB`) for read-only EXIF summary (no GPS coordinates).
+fn read_jpeg_exif_line(path: &Path) -> Option<String> {
+    let mut buf = Vec::with_capacity(4096);
+    File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    clipvaz_core::image_meta::detect_jpeg_exif_summary(&buf)?.format_compact()
+}
+
+/// Reads a bounded public X.509 certificate file (`.cer`/`.crt`/`.der`), refusing private keys.
+fn read_public_cert_snippet(path: &Path) -> Option<String> {
+    let mut buf = Vec::with_capacity(4096);
+    File::open(path)
+        .ok()?
+        .take(clipvaz_core::cert_inspect::MAX_CERT_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let cert = if let Ok(text) = std::str::from_utf8(&buf)
+        && text.contains("-----BEGIN")
+    {
+        clipvaz_core::cert_inspect::inspect_public_cert_pem(text, now_secs)
+    } else {
+        clipvaz_core::cert_inspect::inspect_public_cert_der(&buf, now_secs)
+    }?;
+    Some(clipvaz_core::cert_inspect::format_cert_summary(&cert))
+}
+
+/// Reads a bounded `.url` Windows InternetShortcut safely (HTTP/HTTPS only).
+fn read_safe_url_shortcut_snippet(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(512);
+    file.take(2048).read_to_end(&mut buf).ok()?;
+    let decoded = clipvaz_core::file_list::decode_bounded_text_preview(&buf, buf.len() as u64);
+    let text = decoded
+        .map(|d| d.text)
+        .unwrap_or_else(|| String::from_utf8_lossy(&buf).into_owned());
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("URL")
+        {
+            let target = v.trim();
+            return if clipvaz_core::link_preview::parse_http_url(target).is_some() {
+                Some(target.to_owned())
+            } else {
+                Some("Unsafe shortcut target hidden (only http/https URLs allowed).".to_owned())
+            };
+        }
+    }
+    None
+}
+
+/// Extracts an embedded thumbnail from `.pdn` (XML Base64) or ZIP-based design/Office files
+/// (`.kra`, `.xmind`, `.docx`, `.xlsx`, `.pptx`) without decompressing any deflate stream.
+pub fn extract_embedded_document_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Option<ThumbnailBgra> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let img_bytes = if lower.ends_with(".pdn") {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        File::open(path)
+            .ok()?
+            .take(256 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+        read_pdn_embedded_thumbnail_bytes(&buf)?
+    } else if clipvaz_core::zip_inspect::is_zip_container_ext(&lower) {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        File::open(path)
+            .ok()?
+            .take(2 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+        clipvaz_core::zip_inspect::extract_zip_stored_entry(
+            &buf,
+            &[
+                "preview.png",
+                "mergedimage.png",
+                "Thumbnails/thumbnail.png",
+                "docProps/thumbnail.jpeg",
+                "docProps/thumbnail.png",
+            ],
+        )?
+    } else {
+        return None;
+    };
+    decode_encoded_image_thumbnail(&img_bytes, max_width, max_height)
+}
+
+/// Parses a Paint.NET (`.pdn`) header XML `<thumb png="..."/>` Base64 thumbnail safely.
+fn read_pdn_embedded_thumbnail_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"PDN3") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let marker = "png=\"";
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find('"')? + start;
+    let (_, raw_img) = clipvaz_core::dev_tools::decode_base64_image(&text[start..end]).ok()?;
+    Some(raw_img)
+}
+
+/// Parses pure-Rust DOS/PE header fields (`Arch`, `Subsystem`, `Built`, `Signed`) from <= 4 KiB prefix.
+fn parse_pe_header_info(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let coff = pe_off.checked_add(4)?;
+    if coff.checked_add(20)? > bytes.len() || &bytes[pe_off..coff] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes([bytes[coff], bytes[coff + 1]]);
+    let arch = match machine {
+        0x8664 => "x64",
+        0x014C => "x86",
+        0xAA64 => "ARM64",
+        _ => "Unknown",
+    };
+    let ts = u32::from_le_bytes([
+        bytes[coff + 4],
+        bytes[coff + 5],
+        bytes[coff + 6],
+        bytes[coff + 7],
+    ]);
+    let opt_size = u16::from_le_bytes([bytes[coff + 16], bytes[coff + 17]]) as usize;
+    let opt = coff + 20;
+    let opt_end = opt.checked_add(opt_size)?;
+    if opt_end > bytes.len() || opt_size < 72 {
+        return Some(format!("Arch: {arch}"));
+    }
+    let magic = u16::from_le_bytes([bytes[opt], bytes[opt + 1]]);
+    let subsystem_code = u16::from_le_bytes([bytes[opt + 68], bytes[opt + 69]]);
+    let subsystem = match subsystem_code {
+        2 => "GUI",
+        3 => "Console",
+        1 => "Native",
+        _ => "Other",
+    };
+    let (num_rva_off, dd_off) = match magic {
+        0x020B => (opt + 108, opt + 112), // PE32+
+        0x010B => (opt + 92, opt + 96),   // PE32
+        _ => return Some(format!("Arch: {arch} · Subsystem: {subsystem}")),
+    };
+    let num_rva = if num_rva_off + 4 <= opt_end {
+        u32::from_le_bytes([
+            bytes[num_rva_off],
+            bytes[num_rva_off + 1],
+            bytes[num_rva_off + 2],
+            bytes[num_rva_off + 3],
+        ])
+    } else {
+        0
+    };
+    let sec_dir_off = dd_off + 4 * 8; // IMAGE_DIRECTORY_ENTRY_SECURITY = 4
+    let signed = if num_rva > 4 && sec_dir_off + 8 <= opt_end {
+        let sec_size = u32::from_le_bytes([
+            bytes[sec_dir_off + 4],
+            bytes[sec_dir_off + 5],
+            bytes[sec_dir_off + 6],
+            bytes[sec_dir_off + 7],
+        ]);
+        if sec_size > 0 { "Yes" } else { "No" }
+    } else if num_rva_off + 4 <= opt_end && num_rva <= 4 {
+        "No"
+    } else {
+        "Unknown"
+    };
+    let mut info = format!("Arch: {arch} · Subsystem: {subsystem} · Signed: {signed}");
+    if ts > 0 {
+        let (y, m, d) =
+            clipvaz_core::context_tools::civil_from_days(i64::from(ts).div_euclid(86_400));
+        info.push_str(&format!(" · Built: {y:04}-{m:02}-{d:02}"));
+    }
+    Some(info)
+}
+
+/// Reads Windows PE header + version metadata purely without executing the binary.
 #[cfg(windows)]
 fn read_exe_version_snippet(path: &Path) -> Option<String> {
     use std::ffi::OsStr;
@@ -1398,65 +1704,74 @@ fn read_exe_version_snippet(path: &Path) -> Option<String> {
         ) -> i32;
     }
 
+    let mut lines = Vec::new();
+    if let Ok(mut f) = File::open(path) {
+        let mut hdr = vec![0u8; 4096];
+        if let Ok(n) = f.read(&mut hdr)
+            && let Some(pe_line) = parse_pe_header_info(&hdr[..n])
+        {
+            lines.push(pe_line);
+        }
+    }
+
     let wide_path: Vec<u16> = OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
     let mut handle: u32 = 0;
     let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) };
-    if size == 0 || size > 4 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; size as usize];
-    let ok = unsafe { GetFileVersionInfoW(wide_path.as_ptr(), handle, size, buf.as_mut_ptr()) };
-    if ok == 0 {
-        return None;
-    }
+    if size > 0 && size <= 4 * 1024 * 1024 {
+        let mut buf = vec![0u8; size as usize];
+        let ok = unsafe { GetFileVersionInfoW(wide_path.as_ptr(), handle, size, buf.as_mut_ptr()) };
+        if ok != 0 {
+            let trans_q: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+            let mut trans_ptr: *const std::ffi::c_void = std::ptr::null();
+            let mut trans_len: u32 = 0;
+            let (lang, codepage) = if unsafe {
+                VerQueryValueW(
+                    buf.as_ptr(),
+                    trans_q.as_ptr(),
+                    &mut trans_ptr,
+                    &mut trans_len,
+                )
+            } != 0
+                && !trans_ptr.is_null()
+                && trans_len >= 4
+            {
+                let pair = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
+                (pair[0], pair[1])
+            } else {
+                (0x0409u16, 0x04B0u16)
+            };
 
-    let trans_q: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
-    let mut trans_ptr: *const std::ffi::c_void = std::ptr::null();
-    let mut trans_len: u32 = 0;
-    let (lang, codepage) = if unsafe {
-        VerQueryValueW(
-            buf.as_ptr(),
-            trans_q.as_ptr(),
-            &mut trans_ptr,
-            &mut trans_len,
-        )
-    } != 0
-        && !trans_ptr.is_null()
-        && trans_len >= 4
-    {
-        let pair = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
-        (pair[0], pair[1])
-    } else {
-        (0x0409u16, 0x04B0u16)
-    };
-
-    let mut lines = Vec::new();
-    for &(label, key) in &[
-        ("Product", "ProductName"),
-        ("Version", "FileVersion"),
-        ("Company", "CompanyName"),
-        ("Description", "FileDescription"),
-        ("Copyright", "LegalCopyright"),
-    ] {
-        let sub = format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{key}\0");
-        let sub_w: Vec<u16> = sub.encode_utf16().collect();
-        let mut val_ptr: *const std::ffi::c_void = std::ptr::null();
-        let mut val_len: u32 = 0;
-        if unsafe { VerQueryValueW(buf.as_ptr(), sub_w.as_ptr(), &mut val_ptr, &mut val_len) } != 0
-            && !val_ptr.is_null()
-            && val_len > 1
-        {
-            let slice =
-                unsafe { std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize) };
-            let trimmed_end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let val = String::from_utf16_lossy(&slice[..trimmed_end])
-                .trim()
-                .to_owned();
-            if !val.is_empty() {
-                lines.push(format!("{label}: {val}"));
+            for &(label, key) in &[
+                ("Product", "ProductName"),
+                ("Version", "FileVersion"),
+                ("Company", "CompanyName"),
+                ("Description", "FileDescription"),
+                ("Copyright", "LegalCopyright"),
+            ] {
+                let sub = format!("\\StringFileInfo\\{lang:04x}{codepage:04x}\\{key}\0");
+                let sub_w: Vec<u16> = sub.encode_utf16().collect();
+                let mut val_ptr: *const std::ffi::c_void = std::ptr::null();
+                let mut val_len: u32 = 0;
+                if unsafe {
+                    VerQueryValueW(buf.as_ptr(), sub_w.as_ptr(), &mut val_ptr, &mut val_len)
+                } != 0
+                    && !val_ptr.is_null()
+                    && val_len > 1
+                {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize)
+                    };
+                    let trimmed_end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let val = String::from_utf16_lossy(&slice[..trimmed_end])
+                        .trim()
+                        .to_owned();
+                    if !val.is_empty() {
+                        lines.push(format!("{label}: {val}"));
+                    }
+                }
             }
         }
     }
@@ -2235,7 +2550,8 @@ $obj = @{
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::Write(($obj | ConvertTo-Json -Depth 5 -Compress))
 "#;
-    let mut cmd = Command::new("powershell.exe");
+    let ps_exe = crate::os_artifacts::system_powershell_exe()?;
+    let mut cmd = Command::new(ps_exe);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("CLIPVAZ_OCR_PATH", path);
     run_command_stdout_with_timeout(&mut cmd, std::time::Duration::from_secs(20))
@@ -2496,6 +2812,81 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         let w = ((u64::from(src_w) * u64::from(h)) / u64::from(src_h)).max(1) as u32;
         (w.min(max_w), h)
     }
+}
+
+/// Probes bounded audio/video header metadata (`WAV`/`FLAC`/`MP3`/`MP4`/`MOV`/`M4V`/`M4A`)
+/// for a daemon-resolved local file path, failing closed on UNC/ADS/sensitive paths.
+pub fn probe_media_meta_path(path: &str) -> (Option<String>, Option<u64>) {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\n', '\r', '\0'])
+        || clipvaz_core::file_list::is_unc_network_path(trimmed)
+        || clipvaz_core::file_list::classify_file_path(trimmed)
+            == clipvaz_core::file_list::FilePreviewCategory::SensitiveBlocked
+    {
+        return (None, None);
+    }
+    let ext = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    (|| {
+        use std::io::{Read, Seek};
+        let mut f = std::fs::File::open(trimmed).ok()?;
+        let flen = f.metadata().ok().map(|m| m.len());
+        let mut buf = vec![0u8; 65_536];
+        let n = f.read(&mut buf).ok()?;
+        let slice = &buf[..n];
+        match ext.as_str() {
+            "wav" => {
+                let w = clipvaz_core::convert::inspect_wav_header(slice).ok()?;
+                let info = clipvaz_core::convert::AudioHeaderInfo {
+                    format: "WAV",
+                    sample_rate: w.sample_rate,
+                    channels: w.channels as u8,
+                    bits_per_sample: Some(w.bits_per_sample as u8),
+                    bitrate_kbps: Some(w.bitrate_kbps),
+                    duration_ms: Some(w.duration_ms),
+                };
+                Some((
+                    Some(clipvaz_core::convert::format_audio_header_badge(&info)),
+                    info.duration_ms,
+                ))
+            }
+            "flac" => {
+                let info = clipvaz_core::convert::inspect_flac_header(slice)?;
+                Some((
+                    Some(clipvaz_core::convert::format_audio_header_badge(&info)),
+                    info.duration_ms,
+                ))
+            }
+            "mp3" => {
+                let info = clipvaz_core::convert::inspect_mp3_header(slice, flen)?;
+                Some((
+                    Some(clipvaz_core::convert::format_audio_header_badge(&info)),
+                    info.duration_ms,
+                ))
+            }
+            "mp4" | "mov" | "m4v" | "m4a" => {
+                if let Some(dur) = clipvaz_core::convert::inspect_mp4_duration_ms(slice) {
+                    return Some((None, Some(dur)));
+                }
+                let total_len = flen?;
+                if total_len > 65_536 {
+                    let tail_len = total_len.min(512 * 1024);
+                    f.seek(std::io::SeekFrom::End(-(tail_len as i64))).ok()?;
+                    let mut tail = vec![0u8; tail_len as usize];
+                    let tn = f.read(&mut tail).ok()?;
+                    let dur = clipvaz_core::convert::inspect_mp4_duration_ms(&tail[..tn])?;
+                    return Some((None, Some(dur)));
+                }
+                None
+            }
+            _ => None,
+        }
+    })()
+    .unwrap_or((None, None))
 }
 
 #[cfg(test)]
@@ -2787,5 +3178,31 @@ mod tests {
         assert_eq!(removed_all, 1);
         assert!(!fresh.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pe_header_info_handles_overflow_and_small_data_dirs() {
+        assert!(parse_pe_header_info(b"not-a-pe").is_none());
+        let mut bad_off = vec![0u8; 128];
+        bad_off[0..2].copy_from_slice(b"MZ");
+        bad_off[0x3C..0x40].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        assert!(parse_pe_header_info(&bad_off).is_none());
+
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Console
+        // NumberOfRvaAndSizes = 2 (smaller than SECURITY index 4) with garbage in slot 4.
+        pe[opt + 108..opt + 112].copy_from_slice(&2u32.to_le_bytes());
+        pe[opt + 112 + 32 + 4..opt + 112 + 32 + 8].copy_from_slice(&999u32.to_le_bytes());
+        let info = parse_pe_header_info(&pe).expect("pe info");
+        assert!(info.contains("Arch: x64"), "got: {info}");
+        assert!(info.contains("Subsystem: Console"), "got: {info}");
+        assert!(info.contains("Signed: No"), "got: {info}");
     }
 }

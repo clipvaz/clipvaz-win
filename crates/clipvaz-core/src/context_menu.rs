@@ -10,20 +10,12 @@ use crate::dev_tools::detect_base64_image_ext;
 use crate::mini_tools::looks_like_env_file;
 use crate::smart_content::{SmartKind, detect_smart_kind};
 
-/// Clipboard item kind passed into the pure menu resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuClipKind {
-    Text,
-    RichText,
-    Table,
-    Image,
-    FileList,
-}
+use crate::ClipKind;
 
 /// Complete immutable context for resolving a clip's context menu.
 #[derive(Debug, Clone)]
 pub struct MenuClipContext<'a> {
-    pub kind: MenuClipKind,
+    pub kind: ClipKind,
     pub text: &'a str,
     pub is_sensitive: bool,
     pub is_pinned: bool,
@@ -155,6 +147,7 @@ pub enum MenuActionId {
     UlidToIso,
     SwapPathSlashes,
     OpenPathInExplorer,
+    CopyPath,
     AspectRatioCopy,
     AspectRatioScale50,
     AspectRatioScale200,
@@ -178,6 +171,123 @@ pub enum MenuActionId {
     Delete,
     AiRewrite,
     AiSummary,
+}
+
+impl MenuActionId {
+    /// Maps pure text/format transform actions directly to `TransformOp` (single dispatch source).
+    pub const fn as_transform_op(self) -> Option<crate::smart_content::TransformOp> {
+        use crate::smart_content::TransformOp;
+        match self {
+            Self::FormatJsonPretty => Some(TransformOp::FormatJsonPretty),
+            Self::MinifyJson => Some(TransformOp::MinifyJson),
+            Self::JsonToQuery => Some(TransformOp::JsonToQuery),
+            Self::DecodeJwt => Some(TransformOp::DecodeJwt),
+            Self::DecodeBase64 => Some(TransformOp::DecodeBase64),
+            Self::EncodeBase64 => Some(TransformOp::EncodeBase64),
+            Self::HexToRgb => Some(TransformOp::HexToRgb),
+            Self::HexToHsl => Some(TransformOp::HexToHsl),
+            Self::HexToOklch => Some(TransformOp::HexToOklch),
+            Self::StripUrlTracking => Some(TransformOp::StripUrlTracking),
+            Self::QueryToJson => Some(TransformOp::QueryToJson),
+            Self::OptimizeSvg => Some(TransformOp::OptimizeSvg),
+            Self::SvgToCssDataUri => Some(TransformOp::SvgToCssDataUri),
+            Self::BeautifyCode => Some(TransformOp::BeautifyCode),
+            Self::MinifyCode => Some(TransformOp::MinifyCode),
+            Self::StripEnvValues => Some(TransformOp::StripEnvValues),
+            Self::ConfigToJson => Some(TransformOp::ConfigToJson),
+            Self::ConfigToYaml => Some(TransformOp::ConfigToYaml),
+            Self::ConfigToToml => Some(TransformOp::ConfigToToml),
+            Self::CamelCase => Some(TransformOp::CamelCase),
+            Self::SnakeCase => Some(TransformOp::SnakeCase),
+            Self::KebabCase => Some(TransformOp::KebabCase),
+            Self::PascalCase => Some(TransformOp::PascalCase),
+            Self::Slugify => Some(TransformOp::SlugifySafeFilename),
+            Self::Uppercase => Some(TransformOp::Uppercase),
+            Self::Lowercase => Some(TransformOp::Lowercase),
+            Self::TitleCase => Some(TransformOp::TitleCase),
+            Self::SentenceCase => Some(TransformOp::SentenceCase),
+            Self::UrlEncode => Some(TransformOp::UrlEncode),
+            Self::UrlDecode => Some(TransformOp::UrlDecode),
+            Self::HtmlEntityEncode => Some(TransformOp::HtmlEntityEncode),
+            Self::HtmlEntityDecode => Some(TransformOp::HtmlEntityDecode),
+            Self::JsonStringEscape => Some(TransformOp::JsonStringEscape),
+            Self::JsonStringUnescape => Some(TransformOp::JsonStringUnescape),
+            Self::HashSha256 => Some(TransformOp::HashSha256),
+            Self::HashSha512 => Some(TransformOp::HashSha512),
+            Self::HashMd5 => Some(TransformOp::HashMd5),
+            Self::HashBlake3 => Some(TransformOp::HashBlake3),
+            Self::TrimLines => Some(TransformOp::TrimLines),
+            Self::CollapseSpaces => Some(TransformOp::CollapseSpaces),
+            Self::RemoveBlankLines => Some(TransformOp::RemoveBlankLines),
+            Self::OneSentencePerLine => Some(TransformOp::OneSentencePerLine),
+            Self::AddLineNumbers => Some(TransformOp::AddLineNumbers),
+            Self::SortLinesAsc => Some(TransformOp::SortLinesAsc),
+            Self::RemoveDuplicateLinesKeepOrder => Some(TransformOp::RemoveDuplicateLinesKeepOrder),
+            Self::ReverseText => Some(TransformOp::ReverseText),
+            Self::SortUniqueLines => Some(TransformOp::SortUniqueLines),
+            Self::JoinLines => Some(TransformOp::JoinLines),
+            Self::UnwrapPdfParagraphs => Some(TransformOp::UnwrapPdfParagraphs),
+            Self::ExtractEmails => Some(TransformOp::ExtractEmails),
+            Self::ExtractPhonesWa => Some(TransformOp::ExtractPhonesWa),
+            Self::MaskPii => Some(TransformOp::MaskPii),
+            Self::CurlExtractUrl => Some(TransformOp::CurlExtractUrl),
+            Self::CurlStripHeaders => Some(TransformOp::CurlStripHeaders),
+            Self::CurlToFetch => Some(TransformOp::CurlToFetch),
+            Self::CurlToPythonRequests => Some(TransformOp::CurlToPythonRequests),
+            Self::IsoToUnix => Some(TransformOp::IsoToUnix),
+            Self::UlidToIso => Some(TransformOp::UlidToIso),
+            Self::SwapPathSlashes => Some(TransformOp::SwapPathSlashes),
+            Self::AspectRatioCopy => Some(TransformOp::AspectRatioCopy),
+            Self::AspectRatioScale50 => Some(TransformOp::AspectRatioScale50),
+            Self::AspectRatioScale200 => Some(TransformOp::AspectRatioScale200),
+            Self::NormalizeChatLog => Some(TransformOp::NormalizeChatLog),
+            Self::FinanceSwapUsId => Some(TransformOp::FinanceSwapUsId),
+            Self::FinanceRawNumber => Some(TransformOp::FinanceRawNumber),
+            Self::Paste
+            | Self::SafePasteOneLine
+            | Self::PastePlainText
+            | Self::PastePathsAsText
+            | Self::ToggleQueue
+            | Self::PasteAsFile
+            | Self::TranslateDefault
+            | Self::TranslateToSubmenu
+            | Self::ScanQr
+            | Self::ShowQr
+            | Self::ExtractOcr
+            | Self::ResizeImage50
+            | Self::ResizeImageMaxDim(_)
+            | Self::CompressImageWebp
+            | Self::ImageToBase64
+            | Self::Base64ToImageFile
+            | Self::VerifyFileHashes
+            | Self::CompressPdf
+            | Self::HtmlToMarkdown
+            | Self::TableToMarkdown
+            | Self::TableToCsv
+            | Self::TableToCsvSemicolon
+            | Self::TableToJson
+            | Self::TableToSqlIn
+            | Self::OpenPathInExplorer
+            | Self::CopyPath
+            | Self::FinanceAddTax
+            | Self::FinanceSplitTax
+            | Self::FinanceTerbilang
+            | Self::FinanceCopyDirtySum
+            | Self::UnitConvertCopy(_)
+            | Self::UnitConvertRaw
+            | Self::TogglePin
+            | Self::SaveAsTemplate
+            | Self::TearOffSticker
+            | Self::OpenSourceLink
+            | Self::ToggleShiftInsert
+            | Self::ExcludeApp
+            | Self::MoveToWorkspaceSubmenu
+            | Self::ToggleGlobal
+            | Self::Delete
+            | Self::AiRewrite
+            | Self::AiSummary => None,
+        }
+    }
 }
 
 /// Either a leaf action or a nested submenu.
@@ -376,11 +486,12 @@ pub fn resolve_context_menu(
     let is_multiline = clip.text.contains('\n');
     let is_text_like = matches!(
         clip.kind,
-        MenuClipKind::Text | MenuClipKind::RichText | MenuClipKind::Table
+        ClipKind::Text | ClipKind::RichText | ClipKind::Table
     );
+    let smart_kind = is_text_like.then(|| detect_smart_kind(trimmed)).flatten();
 
     // Special case: Missing local file -> ONLY Copy Path + Delete (zero broken actions).
-    if clip.kind == MenuClipKind::FileList && !clip.file_exists {
+    if clip.kind == ClipKind::FileList && !clip.file_exists {
         sections.push(MenuSection {
             entries: vec![
                 MenuEntry::action(MenuActionId::PastePathsAsText, "Copy Path")
@@ -415,7 +526,7 @@ pub fn resolve_context_menu(
 
     if !clip.is_sensitive {
         match clip.kind {
-            MenuClipKind::Image => {
+            ClipKind::Image => {
                 if clip.ocr_available {
                     g1.push(
                         MenuEntry::action(MenuActionId::ExtractOcr, "Copy Text from Image")
@@ -430,7 +541,7 @@ pub fn resolve_context_menu(
                 }
                 g1.push(build_image_tools_submenu(settings.default_resize_max_dim));
             }
-            MenuClipKind::FileList => {
+            ClipKind::FileList => {
                 if clip.is_image_file {
                     if clip.ocr_available {
                         g1.push(
@@ -456,8 +567,11 @@ pub fn resolve_context_menu(
                     MenuEntry::action(MenuActionId::VerifyFileHashes, "Check File Hash")
                         .with_icon("\u{E83D}"),
                 );
+                g1.push(
+                    MenuEntry::action(MenuActionId::CopyPath, "Copy as Path").with_icon("\u{E8C8}"),
+                );
             }
-            MenuClipKind::Table => {
+            ClipKind::Table => {
                 g1.push(MenuEntry::submenu(
                     "Convert Table",
                     Some("\u{E80A}"),
@@ -470,9 +584,9 @@ pub fn resolve_context_menu(
                     ],
                 ));
             }
-            MenuClipKind::Text | MenuClipKind::RichText => {
-                let smart = detect_smart_kind(trimmed);
-                if clip.kind == MenuClipKind::RichText {
+            ClipKind::Text | ClipKind::RichText => {
+                let smart = smart_kind;
+                if clip.kind == ClipKind::RichText {
                     g1.push(
                         MenuEntry::action(MenuActionId::HtmlToMarkdown, "Paste as Markdown")
                             .with_icon("\u{E943}"),
@@ -666,6 +780,7 @@ pub fn resolve_context_menu(
                             "Open in Explorer",
                         ));
                     }
+                    path_sub.push(MenuEntry::action(MenuActionId::CopyPath, "Copy as Path"));
                     g1.push(MenuEntry::submenu("File Path", Some("\u{E8B7}"), path_sub));
                 }
                 if let Some(ar) = crate::context_tools::detect_aspect_ratio(trimmed) {
@@ -857,7 +972,7 @@ pub fn resolve_context_menu(
         && trimmed.len() <= crate::unit_engine::MAX_STANDALONE_LEN
         && !trimmed.bytes().all(|b| b.is_ascii_digit())
         && !matches!(
-            detect_smart_kind(trimmed),
+            smart_kind,
             Some(
                 SmartKind::HexColor(_)
                     | SmartKind::Url
@@ -903,13 +1018,13 @@ pub fn resolve_context_menu(
     let mut g2: Vec<MenuEntry> = Vec::new();
     let mut paste_as_sub: Vec<MenuEntry> = Vec::new();
     let dirty_ws = clip.text != trimmed || clip.text.contains('\t');
-    if clip.kind == MenuClipKind::FileList {
+    if clip.kind == ClipKind::FileList {
         paste_as_sub.push(
             MenuEntry::action(MenuActionId::PastePathsAsText, "Paste Paths as Text")
                 .with_icon("\u{E8C8}")
                 .with_shortcut("Shift+↵"),
         );
-    } else if clip.kind == MenuClipKind::RichText || dirty_ws || is_multiline {
+    } else if clip.kind == ClipKind::RichText || dirty_ws || is_multiline {
         paste_as_sub.push(
             MenuEntry::action(MenuActionId::PastePlainText, "Paste as Plain Text")
                 .with_icon("\u{E8C8}")
@@ -929,8 +1044,8 @@ pub fn resolve_context_menu(
         .with_shortcut("Q"),
     );
     if !clip.is_sensitive
-        && clip.kind != MenuClipKind::FileList
-        && (clip.kind != MenuClipKind::Text || trimmed.len() >= 64 || is_multiline)
+        && clip.kind != ClipKind::FileList
+        && (clip.kind != ClipKind::Text || trimmed.len() >= 64 || is_multiline)
     {
         paste_as_sub.push(
             MenuEntry::action(MenuActionId::PasteAsFile, "Paste as File").with_icon("\u{E8A5}"),
@@ -962,7 +1077,7 @@ pub fn resolve_context_menu(
 
     if settings.translate_enabled
         && !clip.is_sensitive
-        && matches!(clip.kind, MenuClipKind::Text | MenuClipKind::RichText)
+        && matches!(clip.kind, ClipKind::Text | ClipKind::RichText)
     {
         g2.push(
             MenuEntry::action(MenuActionId::TranslateDefault, "Translate")
@@ -1067,7 +1182,7 @@ pub fn resolve_context_menu(
 mod tests {
     use super::*;
 
-    fn base_clip<'a>(kind: MenuClipKind, text: &'a str) -> MenuClipContext<'a> {
+    fn base_clip<'a>(kind: ClipKind, text: &'a str) -> MenuClipContext<'a> {
         MenuClipContext {
             kind,
             text,
@@ -1109,7 +1224,7 @@ mod tests {
 
     #[test]
     fn image_menu_never_leaks_text_json_or_url_actions() {
-        let clip = base_clip(MenuClipKind::Image, "Image 1920x1080");
+        let clip = base_clip(ClipKind::Image, "Image 1920x1080");
         let sections = resolve_context_menu(
             &clip,
             MenuTargetContext::default(),
@@ -1146,7 +1261,7 @@ mod tests {
     #[test]
     fn url_shows_clean_tracking_only_when_trackers_exist() {
         let tracked = base_clip(
-            MenuClipKind::Text,
+            ClipKind::Text,
             "https://example.com/item?id=42&utm_source=ig&fbclid=abc",
         );
         let tracked_ids = all_action_ids(&resolve_context_menu(
@@ -1156,10 +1271,7 @@ mod tests {
         ));
         assert!(tracked_ids.contains(&MenuActionId::StripUrlTracking));
 
-        let clean = base_clip(
-            MenuClipKind::Text,
-            "https://example.com/item?id=42&sort=asc",
-        );
+        let clean = base_clip(ClipKind::Text, "https://example.com/item?id=42&sort=asc");
         let clean_ids = all_action_ids(&resolve_context_menu(
             &clean,
             MenuTargetContext::default(),
@@ -1170,7 +1282,7 @@ mod tests {
 
     #[test]
     fn multiline_text_promotes_safe_paste_to_position_1_only_in_terminal() {
-        let multi = base_clip(MenuClipKind::Text, "echo hello\necho world");
+        let multi = base_clip(ClipKind::Text, "echo hello\necho world");
         let term_sections = resolve_context_menu(
             &multi,
             MenuTargetContext { is_terminal: true },
@@ -1195,7 +1307,7 @@ mod tests {
 
     #[test]
     fn sensitive_item_hides_ai_and_shows_copy_masked() {
-        let mut sens = base_clip(MenuClipKind::Text, "sk-1234567890abcdef");
+        let mut sens = base_clip(ClipKind::Text, "sk-1234567890abcdef");
         sens.is_sensitive = true;
         let sections = resolve_context_menu(
             &sens,
@@ -1214,7 +1326,7 @@ mod tests {
 
     #[test]
     fn plain_short_text_stays_compact_with_no_empty_sections() {
-        let short = base_clip(MenuClipKind::Text, "Hello Clipvaz");
+        let short = base_clip(ClipKind::Text, "Hello Clipvaz");
         let sections = resolve_context_menu(
             &short,
             MenuTargetContext::default(),
@@ -1240,7 +1352,7 @@ mod tests {
 
     #[test]
     fn unit_convert_submenu_appears_for_units_and_hides_for_sensitive() {
-        let unit = base_clip(MenuClipKind::Text, "36.5c");
+        let unit = base_clip(ClipKind::Text, "36.5c");
         let sections = resolve_context_menu(
             &unit,
             MenuTargetContext::default(),
@@ -1250,7 +1362,7 @@ mod tests {
         assert!(ids.contains(&MenuActionId::UnitConvertCopy(0)));
         assert!(ids.contains(&MenuActionId::UnitConvertRaw));
 
-        let mut sens = base_clip(MenuClipKind::Text, "36.5c");
+        let mut sens = base_clip(ClipKind::Text, "36.5c");
         sens.is_sensitive = true;
         let sens_sections = resolve_context_menu(
             &sens,
@@ -1269,7 +1381,7 @@ mod tests {
         };
 
         // JSON object gets YAML/TOML/Query; JSON array must NOT.
-        let json_obj = base_clip(MenuClipKind::Text, r#"{"host":"localhost","port":8080}"#);
+        let json_obj = base_clip(ClipKind::Text, r#"{"host":"localhost","port":8080}"#);
         let obj_ids = all_action_ids(&resolve_context_menu(
             &json_obj,
             MenuTargetContext::default(),
@@ -1280,7 +1392,7 @@ mod tests {
         assert!(obj_ids.contains(&MenuActionId::ConfigToToml));
         assert!(obj_ids.contains(&MenuActionId::JsonToQuery));
 
-        let json_arr = base_clip(MenuClipKind::Text, r#"[1, 2, 3]"#);
+        let json_arr = base_clip(ClipKind::Text, r#"[1, 2, 3]"#);
         let arr_ids = all_action_ids(&resolve_context_menu(
             &json_arr,
             MenuTargetContext::default(),
@@ -1293,7 +1405,7 @@ mod tests {
 
         // Rust code must NOT show bogus Config -> YAML/TOML/JSON actions.
         let rust_code = base_clip(
-            MenuClipKind::Text,
+            ClipKind::Text,
             "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}",
         );
         let rust_ids = all_action_ids(&resolve_context_menu(
@@ -1308,10 +1420,7 @@ mod tests {
         assert!(!rust_ids.contains(&MenuActionId::ConfigToToml));
 
         // Actual YAML & TOML configs DO expose Config -> JSON/YAML/TOML.
-        let yaml = base_clip(
-            MenuClipKind::Text,
-            "host: localhost\nport: 8080\ndebug: true",
-        );
+        let yaml = base_clip(ClipKind::Text, "host: localhost\nport: 8080\ndebug: true");
         let yaml_ids = all_action_ids(&resolve_context_menu(
             &yaml,
             MenuTargetContext::default(),
@@ -1321,7 +1430,7 @@ mod tests {
         assert!(yaml_ids.contains(&MenuActionId::ConfigToToml));
 
         let toml = base_clip(
-            MenuClipKind::Text,
+            ClipKind::Text,
             "[server]\nhost = \"localhost\"\nport = 8080",
         );
         let toml_ids = all_action_ids(&resolve_context_menu(
@@ -1333,7 +1442,7 @@ mod tests {
         assert!(toml_ids.contains(&MenuActionId::ConfigToYaml));
 
         // RichText, Table, HexColor, SVG, .env, Finance, PDF File, Missing File.
-        let rich = base_clip(MenuClipKind::RichText, "Hello formatted world");
+        let rich = base_clip(ClipKind::RichText, "Hello formatted world");
         assert!(
             all_action_ids(&resolve_context_menu(
                 &rich,
@@ -1343,7 +1452,7 @@ mod tests {
             .contains(&MenuActionId::HtmlToMarkdown)
         );
 
-        let tbl = base_clip(MenuClipKind::Table, "name\tage\nAlice\t30");
+        let tbl = base_clip(ClipKind::Table, "name\tage\nAlice\t30");
         let tbl_ids = all_action_ids(&resolve_context_menu(
             &tbl,
             MenuTargetContext::default(),
@@ -1355,7 +1464,7 @@ mod tests {
         assert!(tbl_ids.contains(&MenuActionId::TableToJson));
         assert!(tbl_ids.contains(&MenuActionId::TableToSqlIn));
 
-        let color = base_clip(MenuClipKind::Text, "#3b82f6");
+        let color = base_clip(ClipKind::Text, "#3b82f6");
         let color_ids = all_action_ids(&resolve_context_menu(
             &color,
             MenuTargetContext::default(),
@@ -1365,7 +1474,7 @@ mod tests {
         assert!(color_ids.contains(&MenuActionId::HexToHsl));
         assert!(color_ids.contains(&MenuActionId::HexToOklch));
 
-        let env = base_clip(MenuClipKind::Text, "API_KEY=secret\nDB_URL=postgres://x");
+        let env = base_clip(ClipKind::Text, "API_KEY=secret\nDB_URL=postgres://x");
         assert!(
             all_action_ids(&resolve_context_menu(
                 &env,
@@ -1375,7 +1484,7 @@ mod tests {
             .contains(&MenuActionId::StripEnvValues)
         );
 
-        let fin = base_clip(MenuClipKind::Text, "Rp 1.500.000");
+        let fin = base_clip(ClipKind::Text, "Rp 1.500.000");
         let fin_ids = all_action_ids(&resolve_context_menu(
             &fin,
             MenuTargetContext::default(),
@@ -1386,7 +1495,7 @@ mod tests {
         assert!(fin_ids.contains(&MenuActionId::FinanceTerbilang));
         assert!(fin_ids.contains(&MenuActionId::FinanceRawNumber));
 
-        let mut pdf = base_clip(MenuClipKind::FileList, r"C:\docs\spec.pdf");
+        let mut pdf = base_clip(ClipKind::FileList, r"C:\docs\spec.pdf");
         pdf.is_pdf_file = true;
         let pdf_ids = all_action_ids(&resolve_context_menu(
             &pdf,
@@ -1396,7 +1505,7 @@ mod tests {
         assert!(pdf_ids.contains(&MenuActionId::CompressPdf));
         assert!(pdf_ids.contains(&MenuActionId::VerifyFileHashes));
 
-        let mut missing = base_clip(MenuClipKind::FileList, r"C:\gone\missing.pdf");
+        let mut missing = base_clip(ClipKind::FileList, r"C:\gone\missing.pdf");
         missing.file_exists = false;
         let missing_ids = all_action_ids(&resolve_context_menu(
             &missing,

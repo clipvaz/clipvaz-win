@@ -1,5 +1,5 @@
 //! Pure UI state, stale-result guard, Single Inline Result Bar formatter, and Last-Used
-//! ranking for the Lean Contextual File Converter (`Wave 1`).
+//! ranking for the Lean Contextual File Converter.
 
 use clipvaz_core::convert::{
     format_size_delta, parse_audio_timestamp_ms, validate_audio_split, validate_audio_trim,

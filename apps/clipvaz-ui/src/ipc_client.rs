@@ -73,6 +73,7 @@ pub struct FilePreviewInfo {
     pub summary: String,
     pub snippet: Option<String>,
     pub has_image_thumb: bool,
+    pub file_count: u32,
 }
 
 /// Current managed storage usage and configured media quota (`AC-01.9`).
@@ -557,6 +558,76 @@ impl DaemonClient {
             Reply::OcrSettings { settings } => Some(settings),
             _ => None,
         })?;
+        Ok(out)
+    }
+
+    /// Reads current GitHub Releases update state and auto-check preference.
+    pub fn get_update_status(&mut self) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::GetUpdateStatus, |r| match r {
+            Reply::UpdateStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Persists the opt-in background auto-check preference.
+    pub fn set_auto_update_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let sequence = self.next_seq()?;
+        let (_, _, out) = self.send_expect(
+            Request::SetAutoUpdateEnabled { sequence, enabled },
+            |r| match r {
+                Reply::UpdateStatus { status } => Some(status),
+                _ => None,
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Starts a non-blocking GitHub Releases latest-version check.
+    pub fn check_for_updates(&mut self) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::CheckForUpdates, |r| match r {
+            Reply::UpdateStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Starts downloading, verifying, and staging the available GitHub release update.
+    pub fn start_update_download(
+        &mut self,
+    ) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::StartUpdateDownload, |r| match r {
+            Reply::UpdateStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Cancels an active update check or download.
+    pub fn cancel_update(&mut self) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let (_, _, out) = self.send_expect(Request::CancelUpdate, |r| match r {
+            Reply::UpdateStatus { status } => Some(status),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Launches the detached updater helper for a verified staged update and shuts down daemon.
+    pub fn apply_staged_update(
+        &mut self,
+    ) -> Result<clipvaz_protocol::UpdateStatusDto, ClientError> {
+        let sequence = self.next_seq()?;
+        let ui_pid = Some(std::process::id());
+        let (_, _, out) = self.send_expect(
+            Request::ApplyStagedUpdate { sequence, ui_pid },
+            |r| match r {
+                Reply::UpdateStatus { status } => Some(status),
+                _ => None,
+            },
+        )?;
         Ok(out)
     }
 
@@ -1096,7 +1167,21 @@ impl DaemonClient {
         Ok(out)
     }
 
-    /// Starts an asynchronous call-by-need conversion job (`Wave 1`).
+    /// Probes bounded audio/video header metadata for a `FileList` clip via the daemon.
+    pub fn probe_media_meta(
+        &mut self,
+        clip_id: u64,
+    ) -> Result<(Option<String>, Option<u64>), ClientError> {
+        let (_, _, out) = self.send_expect(Request::ProbeMediaMeta { clip_id }, |r| match r {
+            Reply::MediaMeta {
+                badge, duration_ms, ..
+            } => Some((badge, duration_ms)),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
+    /// Starts an asynchronous call-by-need conversion job.
     pub fn start_convert_job(
         &mut self,
         req: StartConvertReq,
@@ -1449,14 +1534,46 @@ impl DaemonClient {
                 summary,
                 snippet,
                 has_image_thumb,
+                file_count,
                 ..
             } => Some(FilePreviewInfo {
                 summary,
                 snippet,
                 has_image_thumb,
+                file_count,
             }),
             _ => None,
         })?;
+        Ok(out)
+    }
+
+    /// Fetches preview for a single entry inside a multi-file `FileList` clip (`Peek` stepping).
+    pub fn get_file_preview_at(
+        &mut self,
+        clip_id: u64,
+        file_index: u32,
+    ) -> Result<FilePreviewInfo, ClientError> {
+        let (_, _, out) = self.send_expect(
+            Request::GetFilePreviewAt {
+                clip_id,
+                file_index,
+            },
+            |r| match r {
+                Reply::FilePreview {
+                    summary,
+                    snippet,
+                    has_image_thumb,
+                    file_count,
+                    ..
+                } => Some(FilePreviewInfo {
+                    summary,
+                    snippet,
+                    has_image_thumb,
+                    file_count,
+                }),
+                _ => None,
+            },
+        )?;
         Ok(out)
     }
 
@@ -1569,6 +1686,15 @@ impl DaemonClient {
         Ok(out)
     }
 
+    /// Probes which global hotkey presets are currently occupied by another app or Windows.
+    pub fn probe_hotkey_conflicts(&mut self) -> Result<Vec<String>, ClientError> {
+        let (_, _, out) = self.send_expect(Request::ProbeHotkeyConflicts, |r| match r {
+            Reply::HotkeyConflicts { conflicted_presets } => Some(conflicted_presets),
+            _ => None,
+        })?;
+        Ok(out)
+    }
+
     /// Updates and live-reloads the daemon's global popup hotkey preset (`P2-01`).
     pub fn set_hotkey_preset(&mut self, preset: &str) -> Result<u64, ClientError> {
         let sequence = self.next_seq()?;
@@ -1576,12 +1702,6 @@ impl DaemonClient {
             sequence,
             preset: preset.to_owned(),
         })
-    }
-
-    /// Enables or rolls back the opt-in Explorer `Win+V` override (`NEG-10`, `NEG-50`).
-    pub fn set_win_v_override(&mut self, enabled: bool) -> Result<u64, ClientError> {
-        let sequence = self.next_seq()?;
-        self.send_mutation_rev(Request::SetWinVOverride { sequence, enabled })
     }
 
     /// Reads offline translation add-on preset, default target language, and disk usage (`FR-34`).
@@ -2198,6 +2318,30 @@ pub(crate) fn is_missing_pipe_error(err: &ClientError) -> bool {
     )
 }
 
+/// Returns `true` for transient IPC/pipe errors that should keep `AUTO_RECONNECT_TIMER_ID` retrying.
+pub(crate) fn is_retryable_reconnect_error(err: &ClientError) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    match err {
+        ClientError::ProtocolMismatch | ClientError::Wire(_) => false,
+        ClientError::Io(io_err) => {
+            matches!(
+                io_err.raw_os_error(),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+            ) || matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+            )
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn connect_with_retry_fn<T, E>(
     delays_ms: &[u64],
     mut connect: impl FnMut() -> Result<T, E>,
@@ -2557,6 +2701,7 @@ mod tests {
     #[test]
     fn connect_with_retry_handles_fast_path_cold_boot_and_fatal_error() {
         const TEST_DELAYS: &[u64] = &[25, 40, 60, 100, 125];
+        // 1. Daemon already running: connects immediately without spawning or sleeping.
         let mut spawned = 0;
         let mut slept = Vec::new();
         let (ok, did_spawn) = connect_with_retry_fn(
@@ -2574,6 +2719,7 @@ mod tests {
         assert_eq!(spawned, 0);
         assert!(slept.is_empty());
 
+        // 2. Cold boot: missing pipe spawns once and succeeds on attempt 4.
         let mut attempts = 0;
         let mut spawned = 0;
         let mut slept = Vec::new();
@@ -2595,6 +2741,7 @@ mod tests {
         assert_eq!(spawned, 1);
         assert_eq!(slept, vec![25, 40, 60]);
 
+        // 3. Non-retryable error aborts without spawning.
         let mut spawned = 0;
         let (err, did_spawn) = connect_with_retry_fn(
             TEST_DELAYS,
@@ -2610,6 +2757,7 @@ mod tests {
         assert!(!did_spawn);
         assert_eq!(spawned, 0);
 
+        // 4. Exhaustion reports did_spawn=true so UI can continue polling asynchronously.
         let mut slept = Vec::new();
         let (none, did_spawn) = connect_with_retry_fn(
             TEST_DELAYS,
@@ -2632,5 +2780,24 @@ mod tests {
             io::Error::from_raw_os_error(5)
         )));
         assert!(!is_missing_pipe_error(&ClientError::ProtocolMismatch));
+    }
+
+    #[test]
+    fn is_retryable_reconnect_error_retries_transient_but_stops_on_mismatch() {
+        assert!(is_retryable_reconnect_error(&ClientError::Io(
+            io::Error::from_raw_os_error(2)
+        )));
+        assert!(is_retryable_reconnect_error(&ClientError::Io(
+            io::Error::from_raw_os_error(231)
+        )));
+        assert!(is_retryable_reconnect_error(&ClientError::Io(
+            io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed")
+        )));
+        assert!(!is_retryable_reconnect_error(
+            &ClientError::ProtocolMismatch
+        ));
+        assert!(!is_retryable_reconnect_error(&ClientError::Wire(
+            clipvaz_protocol::WireErrorCode::Busy
+        )));
     }
 }

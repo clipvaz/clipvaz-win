@@ -4,16 +4,17 @@
 //! Pure Rust with zero Win32, UI, SQLite, or network dependencies.
 
 use crate::code_highlight::{CodeLang, detect_code_language};
+use crate::color::parse_any_color_rgb;
 use crate::context_tools::{
     detect_aspect_ratio, detect_css_box_shadow, is_curl_command, is_text_file_path,
     iso_to_unix_secs, parse_css_gradient_stops, ulid_to_iso_utc,
 };
+use crate::daily_tools::is_single_phone_number;
 use crate::file_list::{FilePreviewCategory, classify_file_path, is_unc_network_path};
 use crate::finance_tools::{is_financial_number, quick_sum_dirty_text};
 use crate::mini_tools::looks_like_env_file;
 use crate::rich_preview::{csv_dimensions, evaluate_math_preview};
 use crate::rich_table::{detect_tsv_table, is_valid_svg};
-use crate::role_tools::{extract_and_normalize_phones_wa, parse_any_color_rgb};
 use crate::sensitive::detect_sensitive;
 use crate::smart_content::{SmartKind, detect_smart_kind};
 
@@ -142,6 +143,34 @@ pub struct ResolvedClipType {
     pub badge: &'static str,
 }
 
+/// Complete single-pass clip analysis snapshot shared by badge, filter, preview, chips, and menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedClipAnalysis {
+    pub clip_type: ResolvedClipType,
+    pub smart_kind: Option<SmartKind>,
+    pub color_rgb: Option<u32>,
+    pub code_lang: Option<CodeLang>,
+    pub is_table: bool,
+    pub is_color: bool,
+    pub is_number_or_finance: bool,
+    pub is_contact: bool,
+}
+
+impl ResolvedClipAnalysis {
+    fn from_type(clip_type: ResolvedClipType) -> Self {
+        Self {
+            clip_type,
+            smart_kind: None,
+            color_rgb: None,
+            code_lang: None,
+            is_table: false,
+            is_color: false,
+            is_number_or_finance: false,
+            is_contact: false,
+        }
+    }
+}
+
 /// Pure input snapshot for `classify_clip`.
 #[derive(Debug, Clone, Default)]
 pub struct ClassifyInput<'a> {
@@ -214,17 +243,18 @@ pub fn sniff_magic_bytes(header: &[u8]) -> Option<SemanticType> {
     None
 }
 
-/// Executes the strict 7-stage precedence chain to classify any clip deterministically.
-pub fn classify_clip(input: &ClassifyInput<'_>) -> ResolvedClipType {
+/// Single-pass semantic analyzer returning both `ResolvedClipType` and derived flags/hints
+/// so callers never re-run `detect_smart_kind`, color, table, code, or contact classifiers.
+pub fn analyze_clip(input: &ClassifyInput<'_>) -> ResolvedClipAnalysis {
     let trimmed = input.text.trim();
 
     if input.container == Some(RawContainer::MultiSelect) {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::MultiSelectBatch,
             tier: RenderTier::T1Native,
             badge: "Batch",
-        };
+        });
     }
 
     // Stage 1: Sensitive / Secret Guard (highest priority — beats Hex, URL, Base64, PEM, etc.).
@@ -233,48 +263,48 @@ pub fn classify_clip(input: &ClassifyInput<'_>) -> ResolvedClipType {
     let non_jwt_secret =
         detect_sensitive(trimmed).is_some_and(|k| k != crate::sensitive::SensitiveKind::JwtToken);
     if input.is_sensitive || is_private_pem || is_otpauth || non_jwt_secret {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::SensitiveSecret),
             tier: RenderTier::T3MetadataSafety,
             badge: "Sensitive",
-        };
+        });
     }
 
     // Stage 2: Special File States (Missing > CloudOnly > UNC > Encrypted > Oversized).
     if input.file_missing {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::MissingFile),
             tier: RenderTier::T3MetadataSafety,
             badge: "Missing File",
-        };
+        });
     }
     if input.file_cloud_only {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::CloudOnly),
             tier: RenderTier::T3MetadataSafety,
             badge: "Cloud-Only",
-        };
+        });
     }
     if let Some(fp) = input.file_path
         && is_unc_network_path(fp)
     {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::UncNetwork),
             tier: RenderTier::T3MetadataSafety,
             badge: "Network File",
-        };
+        });
     }
     if input.file_encrypted {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::Encrypted),
             tier: RenderTier::T3MetadataSafety,
             badge: "Encrypted",
-        };
+        });
     }
     if input.byte_len > MAX_AUTO_SNIFF_BYTES
         && matches!(
@@ -282,319 +312,447 @@ pub fn classify_clip(input: &ClassifyInput<'_>) -> ResolvedClipType {
             Some(RawContainer::Text | RawContainer::RichHtml)
         )
     {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::SpecialDefensive,
             semantic: SemanticType::Special(SpecialState::Oversized),
             tier: RenderTier::T3MetadataSafety,
             badge: "Oversized",
-        };
+        });
     }
 
     // Stage 3: FileDrop (Magic Bytes + Extension) or BitmapImage.
     if input.container == Some(RawContainer::BitmapImage) {
-        return ResolvedClipType {
+        return ResolvedClipAnalysis::from_type(ResolvedClipType {
             category: SemanticCategory::FileMedia,
             semantic: SemanticType::FileRasterImage,
             tier: RenderTier::T1Native,
             badge: "Image",
-        };
+        });
     }
     if input.container == Some(RawContainer::FileDrop) || input.file_path.is_some() {
-        return classify_file_drop(input.file_path.unwrap_or(trimmed), input.magic_header);
+        let clip_type = classify_file_drop(input.file_path.unwrap_or(trimmed), input.magic_header);
+        let code_lang =
+            crate::code_highlight::lang_from_filename(input.file_path.unwrap_or(trimmed));
+        return ResolvedClipAnalysis {
+            code_lang,
+            ..ResolvedClipAnalysis::from_type(clip_type)
+        };
     }
+
+    // Single `detect_smart_kind` evaluation reused across stages 4–5.
+    let smart_kind = detect_smart_kind(trimmed);
+    let color_rgb = parse_any_color_rgb(trimmed);
 
     // Stage 4: Exact Visual / Structured Payload.
     if parse_image_data_uri(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::VisualColorVector,
-            semantic: SemanticType::ImageDataUri,
-            tier: RenderTier::T1Native,
-            badge: "Image Data URI",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::VisualColorVector,
+                semantic: SemanticType::ImageDataUri,
+                tier: RenderTier::T1Native,
+                badge: "Image Data URI",
+            })
         };
     }
     if is_valid_svg(trimmed) {
-        return ResolvedClipType {
-            category: SemanticCategory::VisualColorVector,
-            semantic: SemanticType::InlineSvg,
-            tier: RenderTier::T1Native,
-            badge: "SVG Vector",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::VisualColorVector,
+                semantic: SemanticType::InlineSvg,
+                tier: RenderTier::T1Native,
+                badge: "SVG Vector",
+            })
         };
     }
-    if parse_any_color_rgb(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::VisualColorVector,
-            semantic: SemanticType::ColorValue,
-            tier: RenderTier::T1Native,
-            badge: "Color",
+    if let Some(rgb) = color_rgb {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            color_rgb: Some(rgb),
+            is_color: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::VisualColorVector,
+                semantic: SemanticType::ColorValue,
+                tier: RenderTier::T1Native,
+                badge: "Color",
+            })
         };
     }
     if parse_css_gradient_stops(trimmed).is_some() || detect_css_box_shadow(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::VisualColorVector,
-            semantic: SemanticType::CssVisual,
-            tier: RenderTier::T1Native,
-            badge: "CSS Visual",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::VisualColorVector,
+                semantic: SemanticType::CssVisual,
+                tier: RenderTier::T1Native,
+                badge: "CSS Visual",
+            })
         };
     }
-    if detect_smart_kind(trimmed) == Some(SmartKind::Jwt) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::JwtToken,
-            tier: RenderTier::T1Native,
-            badge: "JWT",
+    if smart_kind == Some(SmartKind::Jwt) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::JwtToken,
+                tier: RenderTier::T1Native,
+                badge: "JWT",
+            })
         };
     }
     if parse_pem_block(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::PemCertificate,
-            tier: RenderTier::T1Native,
-            badge: "X.509 PEM",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::PemCertificate,
+                tier: RenderTier::T1Native,
+                badge: "X.509 PEM",
+            })
         };
     }
     if parse_wifi_payload(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::WifiPayload,
-            tier: RenderTier::T1Native,
-            badge: "Wi-Fi QR",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::WifiPayload,
+                tier: RenderTier::T1Native,
+                badge: "Wi-Fi QR",
+            })
         };
     }
     if parse_vcard_or_ical(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::VCardOrIcal,
-            tier: RenderTier::T1Native,
-            badge: "Contact/Event",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_contact: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::VCardOrIcal,
+                tier: RenderTier::T1Native,
+                badge: "Contact/Event",
+            })
         };
     }
     if is_curl_command(trimmed) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::CurlCommand,
-            tier: RenderTier::T1Native,
-            badge: "cURL",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::CurlCommand,
+                tier: RenderTier::T1Native,
+                badge: "cURL",
+            })
         };
     }
-    if detect_smart_kind(trimmed) == Some(SmartKind::Url) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::UrlLink,
-            tier: RenderTier::T1Native,
-            badge: "URL",
+    if smart_kind == Some(SmartKind::Url) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::UrlLink,
+                tier: RenderTier::T1Native,
+                badge: "URL",
+            })
         };
     }
     if detect_tsv_table(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::TabularStructured,
-            semantic: SemanticType::TsvTable,
-            tier: RenderTier::T1Native,
-            badge: "TSV Table",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_table: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TabularStructured,
+                semantic: SemanticType::TsvTable,
+                tier: RenderTier::T1Native,
+                badge: "TSV Table",
+            })
         };
     }
     if csv_dimensions(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::TabularStructured,
-            semantic: SemanticType::CsvTable,
-            tier: RenderTier::T1Native,
-            badge: "CSV Table",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_table: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TabularStructured,
+                semantic: SemanticType::CsvTable,
+                tier: RenderTier::T1Native,
+                badge: "CSV Table",
+            })
         };
     }
-    if detect_smart_kind(trimmed) == Some(SmartKind::Json) {
-        return ResolvedClipType {
-            category: SemanticCategory::TabularStructured,
-            semantic: SemanticType::JsonData,
-            tier: RenderTier::T1Native,
-            badge: "JSON",
+    if smart_kind == Some(SmartKind::Json) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TabularStructured,
+                semantic: SemanticType::JsonData,
+                tier: RenderTier::T1Native,
+                badge: "JSON",
+            })
         };
     }
     if looks_like_env_file(trimmed) {
-        return ResolvedClipType {
-            category: SemanticCategory::TabularStructured,
-            semantic: SemanticType::EnvConfig,
-            tier: RenderTier::T1Native,
-            badge: ".env Config",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TabularStructured,
+                semantic: SemanticType::EnvConfig,
+                tier: RenderTier::T1Native,
+                badge: ".env Config",
+            })
         };
     }
     if trimmed.starts_with("<?xml")
         || (trimmed.starts_with('<')
             && trimmed.ends_with('>')
             && trimmed.contains("</")
-            && !trimmed.to_ascii_lowercase().contains("<html"))
+            && !crate::rich_preview::looks_like_html(trimmed))
     {
-        return ResolvedClipType {
-            category: SemanticCategory::TabularStructured,
-            semantic: SemanticType::XmlData,
-            tier: RenderTier::T1Native,
-            badge: "XML",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TabularStructured,
+                semantic: SemanticType::XmlData,
+                tier: RenderTier::T1Native,
+                badge: "XML",
+            })
         };
     }
 
     // Stage 5: Semantic Micro-Parsers.
-    if parse_stack_trace_top_frame(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::StackTrace,
-            tier: RenderTier::T1Native,
-            badge: "Stack Trace",
+    if crate::rich_preview::explain_cron_expr(trimmed).is_some() {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::CronExpr,
+                tier: RenderTier::T1Native,
+                badge: "Cron",
+            })
         };
     }
-    if trimmed
-        .lines()
-        .any(|l| l.starts_with("@@ ") && l.contains(" @@"))
-    {
-        return ResolvedClipType {
-            category: SemanticCategory::TextMarkup,
-            semantic: SemanticType::GitDiff,
-            tier: RenderTier::T1Native,
-            badge: "Git Diff",
+    if parse_stack_trace_top_frame(trimmed).is_some() {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::StackTrace,
+                tier: RenderTier::T1Native,
+                badge: "Stack Trace",
+            })
+        };
+    }
+    if crate::rich_preview::looks_like_diff(trimmed) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TextMarkup,
+                semantic: SemanticType::GitDiff,
+                tier: RenderTier::T1Native,
+                badge: "Git Diff",
+            })
         };
     }
     if strip_subtitle_timestamps(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::SubtitleText,
-            tier: RenderTier::T1Native,
-            badge: "Subtitle",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::SubtitleText,
+                tier: RenderTier::T1Native,
+                badge: "Subtitle",
+            })
         };
     }
     if detect_aspect_ratio(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::AspectRatio,
-            tier: RenderTier::T1Native,
-            badge: "Aspect Ratio",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::AspectRatio,
+                tier: RenderTier::T1Native,
+                badge: "Aspect Ratio",
+            })
         };
     }
-    if !trimmed.contains('\n')
-        && trimmed.len() <= 24
-        && extract_and_normalize_phones_wa(trimmed).is_ok()
+    if iso_to_unix_secs(trimmed).is_some()
+        || crate::rich_preview::try_build_timestamp_doc(trimmed).is_some()
     {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::PhoneNumber,
-            tier: RenderTier::T1Native,
-            badge: "Phone",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::TimestampValue,
+                tier: RenderTier::T1Native,
+                badge: "Timestamp",
+            })
         };
     }
     if evaluate_math_preview(trimmed).is_some()
         || is_financial_number(trimmed)
         || quick_sum_dirty_text(trimmed).is_some()
+        || crate::role_tools::compute_number_list_stats(trimmed).is_some()
     {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::FinanceOrMath,
-            tier: RenderTier::T1Native,
-            badge: "Finance/Math",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_number_or_finance: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::FinanceOrMath,
+                tier: RenderTier::T1Native,
+                badge: "Finance/Math",
+            })
         };
     }
     if let Some(unit_b) = crate::unit_engine::resolve_standalone_conversion(
         trimmed,
         crate::unit_engine::UnitContext::default(),
     ) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::FinanceOrMath,
-            tier: RenderTier::T1Native,
-            badge: unit_b.badge,
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_number_or_finance: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::FinanceOrMath,
+                tier: RenderTier::T1Native,
+                badge: unit_b.badge,
+            })
         };
     }
-    if iso_to_unix_secs(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::TimestampValue,
-            tier: RenderTier::T1Native,
-            badge: "Timestamp",
+    if is_single_phone_number(trimmed) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_contact: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::PhoneNumber,
+                tier: RenderTier::T1Native,
+                badge: "Phone",
+            })
         };
     }
-    if ulid_to_iso_utc(trimmed).is_some() || detect_smart_kind(trimmed) == Some(SmartKind::Uuid) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::UuidOrUlid,
-            tier: RenderTier::T1Native,
-            badge: "UUID/ULID",
+    if ulid_to_iso_utc(trimmed).is_some() || smart_kind == Some(SmartKind::Uuid) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::UuidOrUlid,
+                tier: RenderTier::T1Native,
+                badge: "UUID/ULID",
+            })
         };
     }
-    if detect_smart_kind(trimmed) == Some(SmartKind::Email) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::EmailAddress,
-            tier: RenderTier::T1Native,
-            badge: "Email",
+    if smart_kind == Some(SmartKind::Email) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            is_contact: true,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::EmailAddress,
+                tier: RenderTier::T1Native,
+                badge: "Email",
+            })
         };
     }
-    if !trimmed.contains('\n')
-        && trimmed.len() <= 24
-        && extract_and_normalize_phones_wa(trimmed).is_ok()
-    {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::PhoneNumber,
-            tier: RenderTier::T1Native,
-            badge: "Phone",
-        };
-    }
-    if detect_smart_kind(trimmed) == Some(SmartKind::Base64) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::Base64Encoded,
-            tier: RenderTier::T1Native,
-            badge: "Base64",
+    if smart_kind == Some(SmartKind::Base64) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::Base64Encoded,
+                tier: RenderTier::T1Native,
+                badge: "Base64",
+            })
         };
     }
     if is_text_file_path(trimmed) {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::FilePathText,
-            tier: RenderTier::T1Native,
-            badge: "File Path",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::FilePathText,
+                tier: RenderTier::T1Native,
+                badge: "File Path",
+            })
         };
     }
     if inspect_unicode_glyph(trimmed).is_some() {
-        return ResolvedClipType {
-            category: SemanticCategory::SemanticMicro,
-            semantic: SemanticType::UnicodeGlyph,
-            tier: RenderTier::T1Native,
-            badge: "Unicode",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::SemanticMicro,
+                semantic: SemanticType::UnicodeGlyph,
+                tier: RenderTier::T1Native,
+                badge: "Unicode",
+            })
         };
     }
 
     // Stage 6: Code / Markdown / Diagram / Markup.
     if looks_like_mermaid(trimmed) {
-        return ResolvedClipType {
-            category: SemanticCategory::TextMarkup,
-            semantic: SemanticType::DiagramMermaid,
-            tier: RenderTier::T1Native,
-            badge: "Mermaid",
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TextMarkup,
+                semantic: SemanticType::DiagramMermaid,
+                tier: RenderTier::T1Native,
+                badge: "Mermaid",
+            })
+        };
+    }
+    if crate::rich_preview::looks_like_html(trimmed) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TextMarkup,
+                semantic: SemanticType::HtmlMarkup,
+                tier: RenderTier::T1Native,
+                badge: "HTML Text",
+            })
         };
     }
     if let Some(lang) = detect_code_language(trimmed, None) {
-        return ResolvedClipType {
-            category: SemanticCategory::CodeDevConfig,
-            semantic: SemanticType::CodeSnippet(lang),
-            tier: RenderTier::T1Native,
-            badge: lang.display_name(),
+        return ResolvedClipAnalysis {
+            smart_kind,
+            code_lang: Some(lang),
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::CodeDevConfig,
+                semantic: SemanticType::CodeSnippet(lang),
+                tier: RenderTier::T1Native,
+                badge: lang.display_name(),
+            })
         };
     }
-    if trimmed.contains("```") || trimmed.starts_with("# ") || trimmed.starts_with("## ") {
-        return ResolvedClipType {
-            category: SemanticCategory::TextMarkup,
-            semantic: SemanticType::Markdown,
-            tier: RenderTier::T1Native,
-            badge: "Markdown",
+    if crate::rich_preview::looks_like_markdown(trimmed) {
+        return ResolvedClipAnalysis {
+            smart_kind,
+            ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+                category: SemanticCategory::TextMarkup,
+                semantic: SemanticType::Markdown,
+                tier: RenderTier::T1Native,
+                badge: "Markdown Text",
+            })
         };
     }
 
     // Stage 7: Plain Text fallback.
-    ResolvedClipType {
-        category: SemanticCategory::TextMarkup,
-        semantic: SemanticType::PlainText,
-        tier: RenderTier::T1Native,
-        badge: "Plain Text",
+    ResolvedClipAnalysis {
+        smart_kind,
+        ..ResolvedClipAnalysis::from_type(ResolvedClipType {
+            category: SemanticCategory::TextMarkup,
+            semantic: SemanticType::PlainText,
+            tier: RenderTier::T1Native,
+            badge: if input.container == Some(RawContainer::RichHtml) {
+                "Rich Text"
+            } else {
+                "Plain Text"
+            },
+        })
     }
 }
 
-fn classify_file_drop(path: &str, magic_header: Option<&[u8]>) -> ResolvedClipType {
+pub fn classify_file_drop(path: &str, magic_header: Option<&[u8]>) -> ResolvedClipType {
     let primary = path.split(" (+").next().unwrap_or(path).trim();
     let lower = primary.to_ascii_lowercase();
     if lower.ends_with(".svg") {
@@ -1050,10 +1208,14 @@ pub fn strip_subtitle_timestamps(raw: &str) -> Option<(usize, String)> {
     Some((cues, out.join(" ")))
 }
 
-fn looks_like_mermaid(raw: &str) -> bool {
+pub(crate) fn looks_like_mermaid(raw: &str) -> bool {
     let first = raw.lines().next().unwrap_or("").trim();
+    if let Some(rest) = first.strip_prefix("graph ") {
+        let dir = rest.split_whitespace().next().unwrap_or("");
+        return matches!(dir, "TD" | "TB" | "BT" | "RL" | "LR")
+            && (raw.contains("-->") || raw.contains("---") || raw.contains("==>"));
+    }
     first.starts_with("flowchart ")
-        || first.starts_with("graph ")
         || first.starts_with("sequenceDiagram")
         || first.starts_with("classDiagram")
         || first.starts_with("erDiagram")
@@ -1160,18 +1322,6 @@ pub fn lookup_http_status(raw: &str) -> Option<HttpStatusInfo> {
     })
 }
 
-/// UTF-8 char-boundary safe truncation (never panics on emoji ZWJ, CJK, or RTL text).
-pub fn truncate_utf8_safe(s: &str, max_chars: usize) -> String {
-    let mut iter = s.char_indices();
-    if let Some((byte_idx, _)) = iter.nth(max_chars) {
-        let mut out = s[..byte_idx].to_owned();
-        out.push('…');
-        out
-    } else {
-        s.to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,57 +1329,57 @@ mod tests {
     #[test]
     fn precedence_resolves_ambiguous_payloads_deterministically() {
         // 1. Inline SVG beats XML.
-        let svg = classify_clip(&ClassifyInput {
+        let svg = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: r#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#,
             ..Default::default()
         });
-        assert_eq!(svg.semantic, SemanticType::InlineSvg);
+        assert_eq!(svg.clip_type.semantic, SemanticType::InlineSvg);
 
         // 2. Image Data URI beats Base64.
-        let data_uri = classify_clip(&ClassifyInput {
+        let data_uri = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
             ..Default::default()
         });
-        assert_eq!(data_uri.semantic, SemanticType::ImageDataUri);
+        assert_eq!(data_uri.clip_type.semantic, SemanticType::ImageDataUri);
 
         // 3. JWT beats Base64.
-        let jwt = classify_clip(&ClassifyInput {
+        let jwt = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
             ..Default::default()
         });
-        assert_eq!(jwt.semantic, SemanticType::JwtToken);
+        assert_eq!(jwt.clip_type.semantic, SemanticType::JwtToken);
 
         // 4. Private Key PEM & otpauth:// trigger SensitiveSecret guard.
-        let priv_key = classify_clip(&ClassifyInput {
+        let priv_key = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
             ..Default::default()
         });
         assert_eq!(
-            priv_key.semantic,
+            priv_key.clip_type.semantic,
             SemanticType::Special(SpecialState::SensitiveSecret)
         );
-        let otp = classify_clip(&ClassifyInput {
+        let otp = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: "otpauth://totp/Clipvaz:user@example.com?secret=JBSWY3DPEHPK3PXP",
             ..Default::default()
         });
         assert_eq!(
-            otp.semantic,
+            otp.clip_type.semantic,
             SemanticType::Special(SpecialState::SensitiveSecret)
         );
 
         // 5. .json file beats plain file.
-        let json_file = classify_clip(&ClassifyInput {
+        let json_file = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::FileDrop),
             file_path: Some(r"C:\proj\package.json"),
             ..Default::default()
         });
-        assert_eq!(json_file.semantic, SemanticType::JsonData);
-        assert_eq!(json_file.tier, RenderTier::T1Native);
+        assert_eq!(json_file.clip_type.semantic, SemanticType::JsonData);
+        assert_eq!(json_file.clip_type.tier, RenderTier::T1Native);
     }
 
     #[test]
@@ -1249,26 +1399,26 @@ mod tests {
 
     #[test]
     fn special_states_magic_bytes_and_utf8_truncation() {
-        let cloud = classify_clip(&ClassifyInput {
+        let cloud = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::FileDrop),
             file_path: Some(r"C:\OneDrive\big.mp4"),
             file_cloud_only: true,
             ..Default::default()
         });
         assert_eq!(
-            cloud.semantic,
+            cloud.clip_type.semantic,
             SemanticType::Special(SpecialState::CloudOnly)
         );
-        assert_eq!(cloud.tier, RenderTier::T3MetadataSafety);
+        assert_eq!(cloud.clip_type.tier, RenderTier::T3MetadataSafety);
 
-        let oversized = classify_clip(&ClassifyInput {
+        let oversized = analyze_clip(&ClassifyInput {
             container: Some(RawContainer::Text),
             text: "hello",
             byte_len: MAX_AUTO_SNIFF_BYTES + 1,
             ..Default::default()
         });
         assert_eq!(
-            oversized.semantic,
+            oversized.clip_type.semantic,
             SemanticType::Special(SpecialState::Oversized)
         );
 
@@ -1284,7 +1434,7 @@ mod tests {
 
         // Emoji ZWJ & CJK safe truncation never panics.
         let emoji = "👨‍👩‍👧‍👦🚀日本語テスト";
-        let cut = truncate_utf8_safe(emoji, 4);
+        let cut = crate::truncate_ellipsis_after(emoji, 4);
         assert!(cut.ends_with('…'));
     }
 
@@ -1312,4 +1462,436 @@ mod tests {
         assert_eq!(cues, 2);
         assert_eq!(clean, "Hello world Second line");
     }
+
+    #[test]
+    fn analyze_clip_is_single_source_for_badge_and_flags() {
+        let cases = [
+            ("#3b82f6", true, false, false, false),
+            ("rgb(59, 130, 246)", true, false, false, false),
+            ("hsl(217, 91%, 60%)", true, false, false, false),
+            ("oklch(0.62 0.19 259)", true, false, false, false),
+            ("a,b,c\n1,2,3\n4,5,6", false, true, false, false),
+            ("col1\tcol2\n1\t2", false, true, false, false),
+            ("Rp 1.500.000", false, false, true, false),
+            ("145000 * 1.11", false, false, true, false),
+            ("0812-3456-7890", false, false, false, true),
+            ("+1 (415) 555-0199", false, false, false, true),
+            ("dev@clipvaz.app", false, false, false, true),
+        ];
+        for (txt, is_color, is_table, is_num, is_contact) in cases {
+            let a = analyze_clip(&ClassifyInput {
+                container: Some(RawContainer::Text),
+                text: txt,
+                byte_len: txt.len() as u64,
+                ..Default::default()
+            });
+            assert_eq!(a.is_color, is_color, "color mismatch for {txt}");
+            assert_eq!(a.is_table, is_table, "table mismatch for {txt}");
+            assert_eq!(a.is_number_or_finance, is_num, "number mismatch for {txt}");
+            assert_eq!(a.is_contact, is_contact, "contact mismatch for {txt}");
+        }
+
+        // Timestamps, negative ints, subtraction math, commented code, and prose must not be hijacked.
+        let classify = |txt: &str| {
+            analyze_clip(&ClassifyInput {
+                container: Some(RawContainer::Text),
+                text: txt,
+                byte_len: txt.len() as u64,
+                ..Default::default()
+            })
+            .clip_type
+            .semantic
+        };
+        assert_eq!(classify("1735689600"), SemanticType::TimestampValue);
+        assert_eq!(classify("1735689600000"), SemanticType::TimestampValue);
+        assert_eq!(classify("100000 - 50000"), SemanticType::FinanceOrMath);
+        assert_ne!(classify("-1234567890"), SemanticType::PhoneNumber);
+        assert_eq!(classify("use <p> tags"), SemanticType::PlainText);
+        assert_eq!(classify("graph of signups"), SemanticType::PlainText);
+        assert_eq!(classify("graph TD\nA --> B"), SemanticType::DiagramMermaid);
+        assert_ne!(
+            classify("# setup\necho ok\nexport FOO=1"),
+            SemanticType::Markdown
+        );
+        assert_eq!(classify("# Title\n- item"), SemanticType::Markdown);
+        assert_eq!(classify("<div><h1>Hi</h1></div>"), SemanticType::HtmlMarkup);
+        assert_eq!(
+            classify("<?xml version=\"1.0\"?><root><a/></root>"),
+            SemanticType::XmlData
+        );
+    }
+
+    #[test]
+    fn cross_module_parity_between_analysis_preview_and_menu() {
+        use crate::context_menu::{
+            MenuActionId, MenuClipContext, MenuEntryKind, MenuSettingsContext, MenuTargetContext,
+            resolve_context_menu,
+        };
+        use crate::rich_preview::{RichPreviewKind, build_rich_preview};
+
+        let samples: &[(&str, bool, Option<RichPreviewKind>, Option<MenuActionId>)] = &[
+            (
+                "#3b82f6",
+                false,
+                Some(RichPreviewKind::Color),
+                Some(MenuActionId::HexToRgb),
+            ),
+            (
+                r#"{"a":1}"#,
+                false,
+                Some(RichPreviewKind::Json),
+                Some(MenuActionId::FormatJsonPretty),
+            ),
+            (
+                "https://clipvaz.app/docs?utm_source=x",
+                false,
+                Some(RichPreviewKind::Url),
+                Some(MenuActionId::StripUrlTracking),
+            ),
+            ("1735689600", false, Some(RichPreviewKind::Timestamp), None),
+            ("100000 - 50000", false, Some(RichPreviewKind::Math), None),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+                true,
+                None,
+                None,
+            ),
+        ];
+
+        for &(text, must_be_sensitive, expect_preview, expect_menu_action) in samples {
+            let analysis = analyze_clip(&ClassifyInput {
+                container: Some(RawContainer::Text),
+                text,
+                byte_len: text.len() as u64,
+                is_sensitive: false,
+                ..Default::default()
+            });
+            if must_be_sensitive {
+                assert_eq!(
+                    analysis.clip_type.semantic,
+                    SemanticType::Special(SpecialState::SensitiveSecret),
+                    "sensitive guard failed for {text}"
+                );
+                continue;
+            }
+            if let Some(kind) = expect_preview {
+                let doc = build_rich_preview(text, None, false)
+                    .unwrap_or_else(|| panic!("expected rich preview for {text}"));
+                assert_eq!(doc.kind, kind, "rich preview mismatch for {text}");
+            }
+            if let Some(want) = expect_menu_action {
+                let sections = resolve_context_menu(
+                    &MenuClipContext {
+                        kind: crate::ClipKind::Text,
+                        text,
+                        is_sensitive: false,
+                        is_pinned: false,
+                        in_queue: false,
+                        in_session_view: false,
+                        is_global: false,
+                        is_image_file: false,
+                        is_pdf_file: false,
+                        file_exists: true,
+                        has_source_ref: false,
+                        source_app: None,
+                        shift_insert_enabled: false,
+                        ocr_available: false,
+                        qr_available: false,
+                    },
+                    MenuTargetContext::default(),
+                    MenuSettingsContext::default(),
+                );
+                let found = sections
+                    .iter()
+                    .flat_map(|s| s.entries.iter())
+                    .any(|e| match &e.kind {
+                        MenuEntryKind::Action(id) => *id == want,
+                        MenuEntryKind::Submenu(ch) => ch
+                            .iter()
+                            .any(|c| matches!(c.kind, MenuEntryKind::Action(id) if id == want)),
+                    });
+                assert!(found, "expected menu action {want:?} for {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_hint_round_trips_truncated_json_svg_code_and_oversized() {
+        let items = vec!["\"abcdefghij\""; 20].join(",");
+        let long_json = format!("{{\"items\":[{items}],\"ok\":true}}");
+        assert!(long_json.len() > 200);
+        let hint =
+            encode_semantic_hint(&long_json, crate::ClipKind::Text, false).expect("json hint");
+        let decoded = decode_semantic_hint(&hint).expect("decode json hint");
+        assert_eq!(decoded.badge, "JSON");
+        assert!(!decoded.is_table && decoded.code_lang.is_none());
+
+        let long_svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">{}</svg>",
+            "<rect x=\"1\" y=\"1\" width=\"2\" height=\"2\" fill=\"#fff\"/>".repeat(6)
+        );
+        let svg_hint =
+            encode_semantic_hint(&long_svg, crate::ClipKind::Text, false).expect("svg hint");
+        let svg_dec = decode_semantic_hint(&svg_hint).expect("decode svg hint");
+        assert_eq!(svg_dec.badge, "SVG Vector");
+
+        let rust_code = "pub fn add(a: i32, b: i32) -> i32 { a + b }";
+        let rs_hint =
+            encode_semantic_hint(rust_code, crate::ClipKind::Text, false).expect("rust hint");
+        let rs_dec = decode_semantic_hint(&rs_hint).expect("decode rust hint");
+        assert_eq!(rs_dec.badge, "Rust");
+        assert_eq!(rs_dec.code_lang, Some(CodeLang::Rust));
+
+        let big = "a".repeat((MAX_AUTO_SNIFF_BYTES as usize) + 16);
+        let big_hint =
+            encode_semantic_hint(&big, crate::ClipKind::Text, false).expect("oversized hint");
+        let big_dec = decode_semantic_hint(&big_hint).expect("decode oversized hint");
+        assert_eq!(big_dec.badge, "Oversized");
+        assert!(big_dec.is_oversized);
+
+        assert_eq!(
+            encode_semantic_hint(&long_json, crate::ClipKind::Text, true),
+            None
+        );
+        assert_eq!(
+            encode_semantic_hint(
+                "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+                crate::ClipKind::Text,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            encode_semantic_hint("file.png", crate::ClipKind::Image, false),
+            None
+        );
+        assert_eq!(decode_semantic_hint("bad"), None);
+        assert_eq!(decode_semantic_hint("z|JSON"), None);
+        assert_eq!(decode_semantic_hint("|NotABadge"), None);
+        assert_eq!(decode_semantic_hint(&format!("|{}", "x".repeat(48))), None);
+    }
+}
+
+/// Compact daemon-computed semantic hint stored on non-sensitive text rows so list
+/// badges and category filters remain accurate even when `preview` is truncated to 160 chars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticHint {
+    pub badge: &'static str,
+    pub smart_kind: Option<SmartKind>,
+    pub code_lang: Option<CodeLang>,
+    pub is_table: bool,
+    pub is_color: bool,
+    pub is_number_or_finance: bool,
+    pub is_contact: bool,
+    pub is_oversized: bool,
+}
+
+const MAX_SEMANTIC_HINT_BYTES: usize = 40;
+
+fn static_badge_from_hint(
+    raw: &str,
+    has_code_flag: bool,
+) -> Option<(&'static str, Option<CodeLang>)> {
+    let code = |lang: CodeLang| has_code_flag.then_some(lang);
+    let out = match raw {
+        "Batch" => ("Batch", None),
+        "Sensitive" => ("Sensitive", None),
+        "Missing File" => ("Missing File", None),
+        "Cloud-Only" => ("Cloud-Only", None),
+        "Network File" => ("Network File", None),
+        "Encrypted" => ("Encrypted", None),
+        "Oversized" => ("Oversized", None),
+        "Image" => ("Image", None),
+        "Image Data URI" => ("Image Data URI", None),
+        "SVG Vector" => ("SVG Vector", None),
+        "Color" => ("Color", None),
+        "CSS Visual" => ("CSS Visual", None),
+        "JWT" => ("JWT", None),
+        "X.509 PEM" => ("X.509 PEM", None),
+        "Wi-Fi QR" => ("Wi-Fi QR", None),
+        "Contact/Event" => ("Contact/Event", None),
+        "cURL" => ("cURL", None),
+        "URL" => ("URL", None),
+        "TSV Table" => ("TSV Table", None),
+        "CSV Table" => ("CSV Table", None),
+        "Table" => ("Table", None),
+        "CSV" => ("CSV", None),
+        "JSON" => ("JSON", code(CodeLang::Json)),
+        ".env Config" => (".env Config", None),
+        "XML" => ("XML", None),
+        "Cron" => ("Cron", None),
+        "Stack Trace" => ("Stack Trace", None),
+        "Git Diff" => ("Git Diff", None),
+        "Diff" => ("Diff", None),
+        "Subtitle" => ("Subtitle", None),
+        "Aspect Ratio" => ("Aspect Ratio", None),
+        "Timestamp" => ("Timestamp", None),
+        "Finance/Math" => ("Finance/Math", None),
+        "Math" => ("Math", None),
+        "Numbers" => ("Numbers", None),
+        "Phone" => ("Phone", None),
+        "UUID/ULID" => ("UUID/ULID", None),
+        "Email" => ("Email", None),
+        "Base64" => ("Base64", None),
+        "File Path" => ("File Path", None),
+        "Unicode" => ("Unicode", None),
+        "Mermaid" => ("Mermaid", None),
+        "HTML Text" => ("HTML Text", None),
+        "Markdown Text" => ("Markdown Text", None),
+        "Rich Text" => ("Rich Text", None),
+        "Plain Text" => ("Plain Text", None),
+        "TypeScript" => ("TypeScript", Some(CodeLang::TypeScript)),
+        "JavaScript" => ("JavaScript", Some(CodeLang::JavaScript)),
+        "Rust" => ("Rust", Some(CodeLang::Rust)),
+        "Python" => ("Python", Some(CodeLang::Python)),
+        "SQL" => ("SQL", Some(CodeLang::Sql)),
+        "HTML" => ("HTML", Some(CodeLang::Html)),
+        "CSS" => ("CSS", Some(CodeLang::Css)),
+        "Go" => ("Go", Some(CodeLang::Go)),
+        "Shell" => ("Shell", Some(CodeLang::Shell)),
+        "C#" => ("C#", Some(CodeLang::CSharp)),
+        "C++" => ("C++", Some(CodeLang::Cpp)),
+        "Number" => ("Number", None),
+        "Temperature" => ("Temperature", None),
+        "Mass" => ("Mass", None),
+        "Length" => ("Length", None),
+        "Area" => ("Area", None),
+        "Volume" => ("Volume", None),
+        "2D Size" => ("2D Size", None),
+        "3D Size" => ("3D Size", None),
+        "CSS / Print" => ("CSS / Print", None),
+        "Storage" => ("Storage", None),
+        "Bandwidth" => ("Bandwidth", None),
+        "Duration" => ("Duration", None),
+        "Frame Rate" => ("Frame Rate", None),
+        "Speed" => ("Speed", None),
+        "Angle" => ("Angle", None),
+        "Energy" => ("Energy", None),
+        "Power" => ("Power", None),
+        "Pressure" => ("Pressure", None),
+        "GPS" => ("GPS", None),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Encodes a zero-payload `<flags>|<badge>` semantic hint from the full clip body.
+/// Returns `None` for sensitive items, non-text kinds, or empty text.
+pub fn encode_semantic_hint(
+    text: &str,
+    kind: crate::ClipKind,
+    is_sensitive: bool,
+) -> Option<String> {
+    if is_sensitive
+        || !matches!(
+            kind,
+            crate::ClipKind::Text | crate::ClipKind::RichText | crate::ClipKind::Table
+        )
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    let container = match kind {
+        crate::ClipKind::RichText => RawContainer::RichHtml,
+        _ => RawContainer::Text,
+    };
+    let analysis = analyze_clip(&ClassifyInput {
+        container: Some(container),
+        text,
+        byte_len: text.len() as u64,
+        is_sensitive: false,
+        ..Default::default()
+    });
+    if analysis.clip_type.semantic == SemanticType::Special(SpecialState::SensitiveSecret) {
+        return None;
+    }
+    let badge = if kind == crate::ClipKind::Table {
+        "Table"
+    } else {
+        crate::rich_preview::badge_from_analysis(text, &analysis)
+    };
+    let is_oversized =
+        analysis.clip_type.semantic == SemanticType::Special(SpecialState::Oversized);
+    let mut flags = String::with_capacity(7);
+    if analysis.code_lang.is_some() {
+        flags.push('c');
+    }
+    if analysis.is_color {
+        flags.push('k');
+    }
+    if analysis.is_number_or_finance {
+        flags.push('n');
+    }
+    if is_oversized {
+        flags.push('o');
+    }
+    if analysis.is_contact {
+        flags.push('p');
+    }
+    if analysis.is_table || kind == crate::ClipKind::Table {
+        flags.push('t');
+    }
+    if analysis.smart_kind == Some(SmartKind::Url) {
+        flags.push('u');
+    }
+    let encoded = format!("{flags}|{badge}");
+    if encoded.len() > MAX_SEMANTIC_HINT_BYTES {
+        return None;
+    }
+    static_badge_from_hint(badge, analysis.code_lang.is_some())?;
+    Some(encoded)
+}
+
+/// Strictly decodes an allowlisted `<flags>|<badge>` hint. Rejects unknown/oversized values.
+pub fn decode_semantic_hint(raw: &str) -> Option<SemanticHint> {
+    if raw.is_empty() || raw.len() > MAX_SEMANTIC_HINT_BYTES {
+        return None;
+    }
+    let (flags, badge_raw) = raw.split_once('|')?;
+    let mut has_code = false;
+    let mut is_color = false;
+    let mut is_number_or_finance = false;
+    let mut is_oversized = false;
+    let mut is_contact = false;
+    let mut is_table = false;
+    let mut is_url = false;
+    for b in flags.bytes() {
+        match b {
+            b'c' => has_code = true,
+            b'k' => is_color = true,
+            b'n' => is_number_or_finance = true,
+            b'o' => is_oversized = true,
+            b'p' => is_contact = true,
+            b't' => is_table = true,
+            b'u' => is_url = true,
+            _ => return None,
+        }
+    }
+    let (badge, code_lang) = static_badge_from_hint(badge_raw, has_code)?;
+    Some(SemanticHint {
+        badge,
+        smart_kind: is_url.then_some(SmartKind::Url),
+        code_lang: if has_code { code_lang } else { None },
+        is_table,
+        is_color,
+        is_number_or_finance,
+        is_contact,
+        is_oversized,
+    })
+}
+
+/// Overlays a validated daemon `SemanticHint` onto a preview-derived `ResolvedClipAnalysis`.
+pub fn apply_semantic_hint(analysis: &mut ResolvedClipAnalysis, hint: &SemanticHint) {
+    analysis.clip_type.badge = hint.badge;
+    if hint.is_oversized {
+        analysis.clip_type.category = SemanticCategory::SpecialDefensive;
+        analysis.clip_type.semantic = SemanticType::Special(SpecialState::Oversized);
+        analysis.clip_type.tier = RenderTier::T3MetadataSafety;
+    }
+    analysis.smart_kind = hint.smart_kind;
+    analysis.code_lang = hint.code_lang;
+    analysis.is_table = hint.is_table;
+    analysis.is_color = hint.is_color;
+    analysis.is_number_or_finance = hint.is_number_or_finance;
+    analysis.is_contact = hint.is_contact;
 }

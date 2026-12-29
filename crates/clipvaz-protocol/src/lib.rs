@@ -71,6 +71,8 @@ pub struct ClipSummaryDto {
     pub workspace_id: String,
     #[serde(default)]
     pub is_global: bool,
+    #[serde(default)]
+    pub semantic_hint: Option<String>,
 }
 
 /// Bounded summary row for a saved Clipboard Session (`P2-07`, `P2-09`).
@@ -210,7 +212,7 @@ pub struct AddonInstallStatusDto {
     pub error_code: Option<WireErrorCode>,
 }
 
-/// Conversion operation kind sent over IPC (`Wave 1`: zero new external crates).
+/// Conversion operation kind sent over IPC (zero new external crates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireConvertKind {
@@ -503,6 +505,14 @@ pub enum Request {
     GetFilePreview {
         clip_id: u64,
     },
+    GetFilePreviewAt {
+        clip_id: u64,
+        file_index: u32,
+    },
+    /// Probes bounded audio/video header metadata in the daemon (zero UI-thread disk I/O).
+    ProbeMediaMeta {
+        clip_id: u64,
+    },
     DetectQr {
         clip_id: u64,
     },
@@ -708,6 +718,7 @@ pub enum Request {
         clip_id: u64,
     },
     GetHotkeySettings,
+    ProbeHotkeyConflicts,
     SetHotkeyPreset {
         sequence: u64,
         preset: String,
@@ -805,6 +816,25 @@ pub enum Request {
     RunImageOcr {
         image_bytes: Vec<u8>,
     },
+    /// Returns current GitHub Release auto-update status and preference.
+    GetUpdateStatus,
+    /// Persists opt-in background auto-check preference.
+    SetAutoUpdateEnabled {
+        sequence: u64,
+        enabled: bool,
+    },
+    /// Starts a non-blocking GitHub Releases latest-version check.
+    CheckForUpdates,
+    /// Starts a non-blocking download, SHA-256 verification, and staging of the available update.
+    StartUpdateDownload,
+    /// Cancels an active update check or download.
+    CancelUpdate,
+    /// Launches the verified detached updater helper and shuts down the daemon for replacement.
+    ApplyStagedUpdate {
+        sequence: u64,
+        #[serde(default)]
+        ui_pid: Option<u32>,
+    },
 }
 
 /// Keyset cursor for `O(log N)` pagination ordered by `(latest_ms DESC, id DESC)`.
@@ -852,6 +882,44 @@ pub struct OcrSettingsDto {
     pub auto_fallback: bool,
     pub accurate_installed: bool,
     pub accurate_disk_bytes: u64,
+}
+
+/// Lifecycle phase for GitHub Releases update checking and staged installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    ReadyToInstall,
+    Applying,
+    Failed,
+    Cancelled,
+}
+
+/// Install distribution mode detected from the running executable location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateInstallKind {
+    Portable,
+    Msi,
+}
+
+/// Bounded update state exposed over IPC (never exposes local filesystem paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusDto {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub install_kind: UpdateInstallKind,
+    pub auto_check_enabled: bool,
+    pub last_check_ms: i64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub error_code: Option<WireErrorCode>,
+    pub error_message: Option<String>,
 }
 
 /// Versioned request envelope sent from `clipvaz-ui` to `clipvaz-daemon`.
@@ -908,6 +976,12 @@ pub enum Reply {
         snippet: Option<String>,
         has_image_thumb: bool,
         missing_count: u32,
+        file_count: u32,
+    },
+    MediaMeta {
+        clip_id: u64,
+        badge: Option<String>,
+        duration_ms: Option<u64>,
     },
     ExtractedText {
         text: String,
@@ -1023,6 +1097,9 @@ pub enum Reply {
         win_v_override: bool,
         hotkey_conflict: bool,
     },
+    HotkeyConflicts {
+        conflicted_presets: Vec<String>,
+    },
     TranslationSettings {
         status: TranslationStatusDto,
     },
@@ -1100,6 +1177,10 @@ pub enum Reply {
     /// Bounded UTF-8 text extracted by daemon-owned OCR (`RunImageOcr`).
     OcrText {
         text: String,
+    },
+    /// Current GitHub Releases update state and auto-check preference.
+    UpdateStatus {
+        status: UpdateStatusDto,
     },
     Error {
         code: WireErrorCode,
@@ -1229,6 +1310,71 @@ pub fn pipe_name_for_session(session_key: &str) -> Result<String, WireErrorCode>
     name.push_str(PIPE_NAME_PREFIX);
     name.push_str(key);
     Ok(name)
+}
+
+/// Canonical global popup hotkey presets shared across daemon and UI (`FR-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotkeyPreset {
+    #[default]
+    WinV,
+    AltV,
+    CtrlAltV,
+    WinShiftV,
+    CtrlShiftV,
+}
+
+impl HotkeyPreset {
+    pub const ALL: [Self; 5] = [
+        Self::WinV,
+        Self::AltV,
+        Self::CtrlAltV,
+        Self::WinShiftV,
+        Self::CtrlShiftV,
+    ];
+
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::WinV => "win_v",
+            Self::AltV => "alt_v",
+            Self::CtrlAltV => "ctrl_alt_v",
+            Self::WinShiftV => "win_shift_v",
+            Self::CtrlShiftV => "ctrl_shift_v",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WinV => "Win+V",
+            Self::AltV => "Alt+V",
+            Self::CtrlAltV => "Ctrl+Alt+V",
+            Self::WinShiftV => "Win+Shift+V",
+            Self::CtrlShiftV => "Ctrl+Shift+V",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "win_v" => Some(Self::WinV),
+            "alt_v" => Some(Self::AltV),
+            "ctrl_alt_v" => Some(Self::CtrlAltV),
+            "win_shift_v" => Some(Self::WinShiftV),
+            "ctrl_shift_v" => Some(Self::CtrlShiftV),
+            _ => None,
+        }
+    }
+
+    pub fn from_slug_or_default(raw: &str) -> Self {
+        Self::from_slug(raw).unwrap_or_default()
+    }
+}
+
+/// Returns `["--instance", key]` when `key` identifies a non-default isolated instance.
+pub fn instance_cli_args(instance_key: &str) -> Vec<&str> {
+    if instance_key.is_empty() || instance_key == "v1" || instance_key == "default" {
+        Vec::new()
+    } else {
+        vec!["--instance", instance_key]
+    }
 }
 
 /// Maps an instance key to its isolated Win32 popup window class name.
@@ -1444,5 +1590,26 @@ mod tests {
             Err(WireErrorCode::InvalidInput)
         );
         assert_eq!(tray_ack_event_name(""), Err(WireErrorCode::InvalidInput));
+    }
+
+    #[test]
+    fn hotkey_preset_and_instance_cli_args_roundtrip() {
+        assert_eq!(HotkeyPreset::default(), HotkeyPreset::WinV);
+        assert_eq!(HotkeyPreset::default().as_slug(), "win_v");
+        assert_eq!(HotkeyPreset::default().label(), "Win+V");
+        for preset in HotkeyPreset::ALL {
+            assert_eq!(HotkeyPreset::from_slug(preset.as_slug()), Some(preset));
+            assert_eq!(HotkeyPreset::from_slug_or_default(preset.as_slug()), preset);
+            assert!(!preset.label().is_empty());
+        }
+        assert_eq!(HotkeyPreset::from_slug("unknown"), None);
+        assert_eq!(
+            HotkeyPreset::from_slug_or_default("unknown"),
+            HotkeyPreset::WinV
+        );
+        assert!(instance_cli_args("").is_empty());
+        assert!(instance_cli_args("v1").is_empty());
+        assert!(instance_cli_args("default").is_empty());
+        assert_eq!(instance_cli_args("e2e_42"), vec!["--instance", "e2e_42"]);
     }
 }

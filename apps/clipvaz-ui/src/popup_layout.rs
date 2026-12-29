@@ -698,7 +698,7 @@ pub fn source_app_fallback_glyph(item: &ClipSummaryDto) -> &'static str {
         "\u{e72e}" // Lock / Shield
     } else if item.pinned {
         "\u{e718}" // Pin
-    } else if item.kind == WireClipKind::Image {
+    } else if item.kind == WireClipKind::Image || is_image_file_clip(item) {
         "\u{e91b}" // Picture
     } else if item.kind == WireClipKind::FileList {
         "\u{e8b7}" // Folder / File
@@ -856,7 +856,7 @@ pub(crate) fn preview_footer_image_rects(
         bottom: h - dip(4),
     };
     let redact_rc = RECT {
-        left: badge_rc.left - dip(4) - dip(52),
+        left: badge_rc.left - dip(4) - dip(64),
         top: footer_top + dip(4),
         right: badge_rc.left - dip(4),
         bottom: h - dip(4),
@@ -1176,5 +1176,31 @@ mod tests {
         assert!(!should_show_preview_panel(false, true, true));
         assert!(!should_show_preview_panel(false, false, false));
         assert!(should_show_preview_panel(false, false, true));
+    }
+
+    #[test]
+    fn source_app_fallback_glyph_uses_picture_for_image_files() {
+        let base = ClipSummaryDto {
+            id: 1,
+            kind: WireClipKind::FileList,
+            preview: "banner_emerald.png".to_owned(),
+            pinned: false,
+            use_count: 1,
+            latest_ms: 0,
+            is_sensitive: false,
+            source_app: None,
+            source_ref: None,
+            source_title: None,
+            note: None,
+            workspace_id: String::new(),
+            is_global: false,
+            semantic_hint: None,
+        };
+        assert_eq!(source_app_fallback_glyph(&base), "\u{e91b}");
+        let doc = ClipSummaryDto {
+            preview: "notes.txt".to_owned(),
+            ..base
+        };
+        assert_eq!(source_app_fallback_glyph(&doc), "\u{e8b7}");
     }
 }

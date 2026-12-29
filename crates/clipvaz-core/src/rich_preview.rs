@@ -1,4 +1,4 @@
-//! Pure, zero-dependency structured preview parser for Clipvaz Wave 1.5 (`Raw | Rendered`).
+//! Pure, zero-dependency structured preview parser for `Raw | Rendered` preview mode.
 //! Transforms Markdown, HTML (safe zero-JS), JSON, Tables, Colors, JWTs, Git Diffs,
 //! URLs, Unix Timestamps, and Code into bounded renderable blocks for `clipvaz-ui`.
 
@@ -10,6 +10,26 @@ use crate::smart_content::{SmartKind, TransformOp, apply_transform, detect_smart
 pub const MAX_PREVIEW_BLOCKS: usize = 64;
 /// Maximum input characters inspected for rich preview parsing.
 const MAX_PARSE_CHARS: usize = 32_768;
+/// Maximum characters rendered for a single line before truncating (prevents GDI/RichEdit stalls on minified files).
+pub const MAX_PREVIEW_LINE_CHARS: usize = 10_000;
+/// Maximum payload byte length eligible for syntax highlighting.
+pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
+
+/// Truncates an excessively long line to `max_chars` with an explicit marker,
+/// reusing `fts_sanitize::truncate_utf8_chars`.
+pub fn truncate_preview_line(line: &str, max_chars: usize) -> String {
+    let clipped = crate::fts_sanitize::truncate_utf8_chars(line, max_chars);
+    if clipped.len() == line.len() {
+        line.to_owned()
+    } else {
+        format!("{clipped} … [line truncated]")
+    }
+}
+
+/// Returns `true` when `byte_len` is small enough for smooth interactive syntax highlighting.
+pub const fn should_highlight_payload(byte_len: usize) -> bool {
+    byte_len <= MAX_HIGHLIGHT_BYTES
+}
 
 /// Semantic kind of rich rendered preview detected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +38,8 @@ pub enum RichPreviewKind {
     Math,
     NumberStats,
     Cron,
+    Certificate,
+    Registry,
     Jwt,
     Json,
     Table,
@@ -39,6 +61,8 @@ impl RichPreviewKind {
             Self::Math => "Calculator",
             Self::NumberStats => "Number Stats",
             Self::Cron => "Cron",
+            Self::Certificate => "Certificate",
+            Self::Registry => "Registry",
             Self::Jwt => "JWT",
             Self::Json => "JSON",
             Self::Table => "Table",
@@ -98,59 +122,47 @@ pub fn format_csv_card_header(text: &str) -> Option<String> {
     }
 }
 
-/// Returns a clear, specific category badge for text/rich-text/table clipboard items:
-/// `Plain Text`, `Markdown Text`, `HTML Text`, `Rich Text`, `CSV`, `Math`, `Cron`, `JSON`, `Code`, etc.
+/// Formats the concise UI category badge from a precomputed `ResolvedClipAnalysis`.
+pub fn badge_from_analysis(
+    text: &str,
+    analysis: &crate::type_registry::ResolvedClipAnalysis,
+) -> &'static str {
+    let trimmed = text.trim();
+    match analysis.clip_type.semantic {
+        crate::type_registry::SemanticType::TsvTable => "Table",
+        crate::type_registry::SemanticType::CsvTable => "CSV",
+        crate::type_registry::SemanticType::GitDiff => "Diff",
+        crate::type_registry::SemanticType::FinanceOrMath => {
+            if evaluate_math_preview(trimmed).is_some() {
+                "Math"
+            } else if crate::role_tools::compute_number_list_stats(trimmed).is_some() {
+                "Numbers"
+            } else {
+                analysis.clip_type.badge
+            }
+        }
+        _ => analysis.clip_type.badge,
+    }
+}
+
+/// Returns a clear, specific category badge for text/rich-text/table clipboard items,
+/// delegating strictly to `type_registry::analyze_clip` (single source of truth).
 pub fn classify_text_badge(text: &str, is_rich_text: bool, is_table: bool) -> &'static str {
     let trimmed = text.trim();
-    if is_table || detect_tsv_table(trimmed).is_some() {
+    if is_table {
         return "Table";
     }
-    if evaluate_math_preview(trimmed).is_some() {
-        return "Math";
-    }
-    if crate::role_tools::compute_number_list_stats(trimmed).is_some() {
-        return "Numbers";
-    }
-    if explain_cron_expr(trimmed).is_some() {
-        return "Cron";
-    }
-    if let Some(smart) = detect_smart_kind(trimmed) {
-        return match smart {
-            SmartKind::HexColor(_) => "Color",
-            SmartKind::Jwt => "JWT",
-            SmartKind::Json => "JSON",
-            SmartKind::Url => "URL",
-            SmartKind::Base64 => "Base64",
-            SmartKind::Email => "Email",
-            SmartKind::Uuid => "UUID",
-        };
-    }
-    if try_build_timestamp_doc(trimmed).is_some() {
-        return "Timestamp";
-    }
-    if parse_csv_rows(trimmed, 8).is_some() {
-        return "CSV";
-    }
-    if looks_like_diff(trimmed) {
-        return "Diff";
-    }
-    if looks_like_html(trimmed) {
-        return "HTML Text";
-    }
-    if looks_like_markdown(trimmed) {
-        return "Markdown Text";
-    }
-    if let Some(lang) = detect_code_language(trimmed, None) {
-        return lang.display_name();
-    }
-    if looks_like_code(trimmed) {
-        return "Code";
-    }
-    if is_rich_text {
-        "Rich Text"
-    } else {
-        "Plain Text"
-    }
+    let analysis = crate::type_registry::analyze_clip(&crate::type_registry::ClassifyInput {
+        container: Some(if is_rich_text {
+            crate::type_registry::RawContainer::RichHtml
+        } else {
+            crate::type_registry::RawContainer::Text
+        }),
+        text: trimmed,
+        byte_len: trimmed.len() as u64,
+        ..Default::default()
+    });
+    badge_from_analysis(trimmed, &analysis)
 }
 
 /// Builds a rich preview specifically for a local text/markup/data file (`.html`, `.md`, `.csv`, `.ipynb`).
@@ -160,8 +172,17 @@ pub fn build_rich_preview_for_file(path: &str, content: &str) -> Option<RichPrev
     if bounded.is_empty() {
         return None;
     }
+    if lower.ends_with(".reg") && looks_like_reg(&bounded) {
+        return Some(build_reg_doc(&bounded));
+    }
+    if lower.ends_with(".psv")
+        && let Some(rows) = crate::rich_table::parse_psv_rows(&bounded, MAX_PREVIEW_BLOCKS)
+    {
+        return Some(build_table_doc(RichPreviewKind::Csv, rows));
+    }
     if lower.ends_with(".csv")
         && let Some(rows) = parse_csv_rows(&bounded, MAX_PREVIEW_BLOCKS)
+            .or_else(|| crate::rich_table::parse_semicolon_csv_rows(&bounded, MAX_PREVIEW_BLOCKS))
     {
         return Some(build_table_doc(RichPreviewKind::Csv, rows));
     }
@@ -267,7 +288,7 @@ pub fn build_rich_preview(
     let bounded: String = trimmed.chars().take(MAX_PARSE_CHARS).collect();
 
     // 1. Live Color Card (`#HEX`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `oklch()`)
-    if let Some(rgb) = crate::role_tools::parse_any_color_rgb(&bounded) {
+    if let Some(rgb) = crate::color::parse_any_color_rgb(&bounded) {
         return Some(build_color_doc(rgb));
     }
 
@@ -360,29 +381,49 @@ pub fn build_rich_preview(
         return Some(doc);
     }
 
+    // 2b. Public X.509 Certificate PEM (strictly rejects PRIVATE KEY blocks)
+    if bounded.contains("-----BEGIN CERTIFICATE-----") {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        if let Some(cert) = crate::cert_inspect::inspect_public_cert_pem(&bounded, now_secs) {
+            return Some(build_cert_doc(&cert));
+        }
+    }
+
+    // 2c. Windows Registry (.reg) read-only parser (never invokes regedit.exe)
+    if looks_like_reg(&bounded) {
+        return Some(build_reg_doc(&bounded));
+    }
+
+    // Single `detect_smart_kind` pass reused across JWT / JSON / URL cards.
+    let smart_kind = detect_smart_kind(&bounded);
+
     // 3. JWT Decoded Card
-    if let Some(SmartKind::Jwt) = detect_smart_kind(&bounded)
+    if let Some(SmartKind::Jwt) = smart_kind
         && let Ok(decoded) = apply_transform(&bounded, TransformOp::DecodeJwt)
     {
         return Some(build_json_like_doc(RichPreviewKind::Jwt, &decoded));
     }
 
     // 4. Pretty JSON
-    if let Some(SmartKind::Json) = detect_smart_kind(&bounded) {
+    if let Some(SmartKind::Json) = smart_kind {
         let pretty = apply_transform(&bounded, TransformOp::FormatJsonPretty).unwrap_or(bounded);
         return Some(build_json_like_doc(RichPreviewKind::Json, &pretty));
     }
 
     // 5. URL Breakdown
-    if let Some(SmartKind::Url) = detect_smart_kind(&bounded) {
+    if let Some(SmartKind::Url) = smart_kind {
         return Some(build_url_doc(&bounded));
     }
 
     // 6. Tabular Data (TSV/Table clip or CSV text)
-    if (is_table_clip || detect_tsv_table(&bounded).is_some())
-        && let Some(tbl) = detect_tsv_table(&bounded)
+    if let Some(tbl) = detect_tsv_table(&bounded)
         && !tbl.rows.is_empty()
     {
+        let _ = is_table_clip;
         return Some(build_table_doc(RichPreviewKind::Table, tbl.rows));
     }
     if let Some(csv_rows) = parse_csv_rows(&bounded, MAX_PREVIEW_BLOCKS) {
@@ -890,7 +931,7 @@ fn build_color_doc(rgb: u32) -> RichPreviewDoc {
     }
 }
 
-fn try_build_timestamp_doc(s: &str) -> Option<RichPreviewDoc> {
+pub(crate) fn try_build_timestamp_doc(s: &str) -> Option<RichPreviewDoc> {
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -985,6 +1026,59 @@ fn build_url_doc(url: &str) -> RichPreviewDoc {
     }
 }
 
+fn build_cert_doc(cert: &crate::cert_inspect::CertSummary) -> RichPreviewDoc {
+    let mut blocks = Vec::new();
+    if let Some(ref s) = cert.subject_cn {
+        blocks.push(PreviewBlock::Heading {
+            level: 2,
+            text: s.clone(),
+        });
+    }
+    if let Some(ref i) = cert.issuer_cn {
+        blocks.push(PreviewBlock::KeyValue {
+            key: "Issuer".to_owned(),
+            value: i.clone(),
+            accent: false,
+        });
+    }
+    if let (Some(nb), Some(na)) = (&cert.not_before, &cert.not_after) {
+        blocks.push(PreviewBlock::KeyValue {
+            key: "Valid".to_owned(),
+            value: format!(
+                "{nb} → {na}{}",
+                if cert.is_expired { " (EXPIRED)" } else { "" }
+            ),
+            accent: cert.is_expired,
+        });
+    }
+    if !cert.san_entries.is_empty() {
+        blocks.push(PreviewBlock::KeyValue {
+            key: "SAN".to_owned(),
+            value: cert.san_entries.join(", "),
+            accent: false,
+        });
+    }
+    blocks.push(PreviewBlock::KeyValue {
+        key: "Algorithm".to_owned(),
+        value: cert.sig_alg.to_owned(),
+        accent: false,
+    });
+    blocks.push(PreviewBlock::KeyValue {
+        key: "Serial".to_owned(),
+        value: cert.serial_hex.clone(),
+        accent: false,
+    });
+    blocks.push(PreviewBlock::KeyValue {
+        key: "SHA-256".to_owned(),
+        value: cert.sha256_thumbprint.clone(),
+        accent: true,
+    });
+    RichPreviewDoc {
+        kind: RichPreviewKind::Certificate,
+        blocks,
+    }
+}
+
 fn build_json_like_doc(kind: RichPreviewKind, pretty: &str) -> RichPreviewDoc {
     let mut blocks = Vec::new();
     for line in pretty.lines().take(MAX_PREVIEW_BLOCKS) {
@@ -995,14 +1089,14 @@ fn build_json_like_doc(kind: RichPreviewKind, pretty: &str) -> RichPreviewDoc {
             LineTone::Normal
         };
         blocks.push(PreviewBlock::CodeLine {
-            text: line.to_owned(),
+            text: truncate_preview_line(line, MAX_PREVIEW_LINE_CHARS),
             tone,
         });
     }
     RichPreviewDoc { kind, blocks }
 }
 
-fn looks_like_diff(s: &str) -> bool {
+pub(crate) fn looks_like_diff(s: &str) -> bool {
     let mut has_header = false;
     let mut adds = 0usize;
     let mut dels = 0usize;
@@ -1018,6 +1112,151 @@ fn looks_like_diff(s: &str) -> bool {
     has_header || (adds >= 2 && dels >= 1)
 }
 
+/// Returns `true` when `s` starts with a Windows `.reg` export header.
+pub fn looks_like_reg(s: &str) -> bool {
+    let first = s
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    first.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
+        || first.eq_ignore_ascii_case("REGEDIT4")
+}
+
+fn split_reg_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.first() == Some(&b'"') {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'"' => {
+                    let rest = line[i + 1..].trim_start();
+                    let val = rest.strip_prefix('=')?;
+                    return Some((&line[..i + 1], val));
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    line.split_once('=')
+}
+
+fn build_reg_doc(s: &str) -> RichPreviewDoc {
+    let mut blocks = Vec::new();
+    let mut truncated = false;
+    let mut in_hex_cont = false;
+    let mut hex_key = String::new();
+    for raw_line in s.trim_start_matches('\u{FEFF}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with(';')
+            || line.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
+            || line.eq_ignore_ascii_case("REGEDIT4")
+        {
+            in_hex_cont = false;
+            continue;
+        }
+        if blocks.len() >= MAX_PREVIEW_BLOCKS {
+            truncated = true;
+            break;
+        }
+        if in_hex_cont {
+            let continues = line.ends_with('\\');
+            blocks.push(PreviewBlock::CodeLine {
+                text: truncate_preview_line(
+                    &format!("  {hex_key}: {line}"),
+                    MAX_PREVIEW_LINE_CHARS,
+                ),
+                tone: LineTone::Normal,
+            });
+            in_hex_cont = continues;
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = &line[1..line.len() - 1];
+            if let Some(del_key) = inner.strip_prefix('-') {
+                blocks.push(PreviewBlock::CodeLine {
+                    text: truncate_preview_line(
+                        &format!("DELETE KEY: {del_key}"),
+                        MAX_PREVIEW_LINE_CHARS,
+                    ),
+                    tone: LineTone::DiffDel,
+                });
+            } else {
+                blocks.push(PreviewBlock::Heading {
+                    level: 2,
+                    text: truncate_preview_line(inner, MAX_PREVIEW_LINE_CHARS),
+                });
+            }
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_reg_key_value(line) {
+            let raw_key = lhs.trim();
+            let key = if raw_key == "@" {
+                "(Default)".to_owned()
+            } else {
+                raw_key
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw_key)
+                    .to_owned()
+            };
+            let val = rhs.trim();
+            let val_lower = val.to_ascii_lowercase();
+            if val == "-" {
+                blocks.push(PreviewBlock::CodeLine {
+                    text: truncate_preview_line(
+                        &format!("DELETE VALUE: {key}"),
+                        MAX_PREVIEW_LINE_CHARS,
+                    ),
+                    tone: LineTone::DiffDel,
+                });
+            } else if val_lower.starts_with("dword:") {
+                let hex = &val[6..];
+                let valid = hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+                if valid {
+                    blocks.push(PreviewBlock::KeyValue {
+                        key,
+                        value: format!("DWORD 0x{}", hex.to_ascii_uppercase()),
+                        accent: true,
+                    });
+                } else {
+                    blocks.push(PreviewBlock::CodeLine {
+                        text: truncate_preview_line(
+                            &format!("{key} = [Invalid DWORD: {hex}]"),
+                            MAX_PREVIEW_LINE_CHARS,
+                        ),
+                        tone: LineTone::DiffDel,
+                    });
+                }
+            } else {
+                if val_lower.starts_with("hex") && val.ends_with('\\') {
+                    in_hex_cont = true;
+                    hex_key = key.clone();
+                }
+                blocks.push(PreviewBlock::KeyValue {
+                    key,
+                    value: truncate_preview_line(val, MAX_PREVIEW_LINE_CHARS),
+                    accent: false,
+                });
+            }
+        }
+    }
+    if truncated && let Some(last) = blocks.last_mut() {
+        *last = PreviewBlock::CodeLine {
+            text: format!("… (truncated at {MAX_PREVIEW_BLOCKS} entries)"),
+            tone: LineTone::Normal,
+        };
+    }
+    RichPreviewDoc {
+        kind: RichPreviewKind::Registry,
+        blocks,
+    }
+}
+
 fn build_diff_doc(s: &str) -> RichPreviewDoc {
     let mut blocks = Vec::new();
     for line in s.lines().take(MAX_PREVIEW_BLOCKS) {
@@ -1031,7 +1270,7 @@ fn build_diff_doc(s: &str) -> RichPreviewDoc {
             LineTone::Normal
         };
         blocks.push(PreviewBlock::CodeLine {
-            text: line.to_owned(),
+            text: truncate_preview_line(line, MAX_PREVIEW_LINE_CHARS),
             tone,
         });
     }
@@ -1057,31 +1296,42 @@ fn has_meaningful_html_structure(html: &str) -> bool {
         || low.matches("<p").count() >= 2
 }
 
-fn looks_like_html(s: &str) -> bool {
+pub(crate) fn looks_like_html(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
-    low.contains("<div")
-        || low.contains("<p>")
-        || low.contains("<h1")
-        || low.contains("<h2")
-        || low.contains("<ul")
-        || low.contains("<table")
-        || low.contains("<a href")
-        || low.contains("<!doctype html")
-        || low.contains("<html")
-        || low.contains("<body")
+    let has_tag = |name: &str| {
+        let open = format!("<{name}");
+        low.match_indices(&open).any(|(idx, _)| {
+            let after = low[idx + open.len()..].chars().next();
+            matches!(after, Some('>' | ' ' | '\t' | '\n' | '\r' | '/'))
+                && low[idx..].contains('>')
+                && low.contains(&format!("</{name}>"))
+        })
+    };
+    low.contains("<!doctype html")
+        || (low.contains("<html") && low.contains("</html>"))
+        || has_tag("div")
+        || has_tag("p")
+        || has_tag("h1")
+        || has_tag("h2")
+        || has_tag("ul")
+        || has_tag("table")
+        || has_tag("body")
+        || (low.contains("<a href=") && low.contains("</a>"))
 }
 
-fn looks_like_markdown(s: &str) -> bool {
+pub(crate) fn looks_like_markdown(s: &str) -> bool {
     let mut signals = 0usize;
     for line in s.lines().take(30) {
         let t = line.trim_start();
-        if t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") {
+        if t.starts_with("## ") || t.starts_with("### ") || t.starts_with("```") {
             signals += 2;
-        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("> ") {
-            signals += 1;
-        } else if t.starts_with("```") {
-            signals += 2;
-        } else if t.contains("**") || t.contains("](") {
+        } else if t.starts_with("# ")
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("> ")
+            || t.contains("**")
+            || t.contains("](")
+        {
             signals += 1;
         }
     }
@@ -1091,7 +1341,50 @@ fn looks_like_markdown(s: &str) -> bool {
 fn build_markdown_doc(kind: RichPreviewKind, md: &str) -> RichPreviewDoc {
     let mut blocks = Vec::new();
     let mut in_fence = false;
-    for raw in md.lines() {
+    let mut lines = md.lines().peekable();
+    // Parse optional leading YAML frontmatter (`---\nkey: val\n---`) into clean KeyValue cards.
+    if kind == RichPreviewKind::Markdown && lines.peek().is_some_and(|l| l.trim() == "---") {
+        let mut fm_lines = Vec::new();
+        let mut closed = false;
+        let _ = lines.next();
+        for raw in lines.by_ref() {
+            if raw.trim() == "---" || raw.trim() == "..." {
+                closed = true;
+                break;
+            }
+            fm_lines.push(raw.trim_end());
+            if fm_lines.len() >= 24 {
+                break;
+            }
+        }
+        if closed && !fm_lines.is_empty() {
+            for fm in fm_lines {
+                if let Some((k, v)) = fm.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if !key.is_empty() {
+                        blocks.push(PreviewBlock::KeyValue {
+                            key: key.to_owned(),
+                            value: val.to_owned(),
+                            accent: matches!(key, "title" | "name"),
+                        });
+                    }
+                }
+            }
+            if !blocks.is_empty() {
+                blocks.push(PreviewBlock::Divider);
+            }
+        } else {
+            // Unclosed frontmatter: render as plain lines instead of swallowing the document.
+            blocks.push(PreviewBlock::Divider);
+            for fm in fm_lines {
+                blocks.push(PreviewBlock::Paragraph {
+                    text: fm.to_owned(),
+                });
+            }
+        }
+    }
+    for raw in lines {
         if blocks.len() >= MAX_PREVIEW_BLOCKS {
             break;
         }
@@ -1212,7 +1505,7 @@ fn build_code_doc(s: &str, lang: Option<CodeLang>) -> RichPreviewDoc {
             LineTone::Normal
         };
         blocks.push(PreviewBlock::CodeLine {
-            text: line.to_owned(),
+            text: truncate_preview_line(line, MAX_PREVIEW_LINE_CHARS),
             tone,
         });
     }
@@ -1323,5 +1616,75 @@ mod tests {
             .join("\n");
         assert!(joined.contains("x = [1, 2, 3]"), "got: {joined}");
         assert!(joined.contains("print(x[0])"), "got: {joined}");
+    }
+
+    #[test]
+    fn truncates_pathologically_long_lines_and_guards_highlight_size() {
+        let long = "a".repeat(MAX_PREVIEW_LINE_CHARS + 250);
+        let clipped = truncate_preview_line(&long, MAX_PREVIEW_LINE_CHARS);
+        assert!(clipped.ends_with(" … [line truncated]"));
+        assert!(clipped.chars().count() < long.chars().count());
+        assert_eq!(truncate_preview_line("short", 100), "short");
+        assert!(should_highlight_payload(MAX_HIGHLIGHT_BYTES));
+        assert!(!should_highlight_payload(MAX_HIGHLIGHT_BYTES + 1));
+    }
+
+    #[test]
+    fn reg_preview_parses_keys_deletions_and_flags_bad_dword() {
+        let reg = "\u{FEFF}Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Clipvaz]\r\n@=\"Main\"\r\n\"a=b\"=\"c=d\"\r\n\"Say \\\"Hi\\\"\"=\"ok\"\r\n\"Enabled\"=dword:00000001\r\n\"Mixed\"=Dword:0000000A\r\n\"Short\"=dword:0000001\r\n\"Long\"=dword:000000001\r\n\"Bin\"=hex(2):01,02,\\\r\n  03,04\r\n\"Broken\"=dword:12ZZ\r\n\"Old\"=-\r\n[-HKEY_CURRENT_USER\\Software\\Old]\r\n";
+        let doc = build_rich_preview(reg, None, false).expect("reg doc");
+        assert_eq!(doc.kind, RichPreviewKind::Registry);
+        assert!(
+            doc.blocks.iter().any(
+                |b| matches!(b, PreviewBlock::Heading { text, .. } if text.contains("Clipvaz"))
+            )
+        );
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::KeyValue { key, value, .. } if key == "a=b" && value == "\"c=d\"")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::KeyValue { key, value, .. } if key.contains("Say \\\"Hi\\\"") && value == "\"ok\"")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::KeyValue { key, value, .. } if key == "Enabled" && value == "DWORD 0x00000001")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::KeyValue { key, value, .. } if key == "Mixed" && value == "DWORD 0x0000000A")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::CodeLine { text, tone: LineTone::DiffDel } if text.contains("Short = [Invalid DWORD"))));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::CodeLine { text, tone: LineTone::DiffDel } if text.contains("Long = [Invalid DWORD"))));
+        assert!(doc.blocks.iter().any(
+            |b| matches!(b, PreviewBlock::CodeLine { text, .. } if text.contains("Bin: 03,04"))
+        ));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::CodeLine { text, tone: LineTone::DiffDel } if text.contains("Invalid DWORD"))));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::CodeLine { text, tone: LineTone::DiffDel } if text.contains("DELETE VALUE"))));
+        assert!(doc.blocks.iter().any(|b| matches!(b, PreviewBlock::CodeLine { text, tone: LineTone::DiffDel } if text.contains("DELETE KEY"))));
+        assert!(!looks_like_reg("Hello plain text"));
+
+        let mut big =
+            String::from("Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Big]\r\n");
+        for i in 0..(MAX_PREVIEW_BLOCKS + 10) {
+            big.push_str(&format!("\"K{i}\"=\"V{i}\"\r\n"));
+        }
+        let big_doc = build_rich_preview(&big, None, false).expect("big reg doc");
+        assert_eq!(big_doc.blocks.len(), MAX_PREVIEW_BLOCKS);
+        assert!(matches!(
+            big_doc.blocks.last(),
+            Some(PreviewBlock::CodeLine { text, .. }) if text.contains("truncated")
+        ));
+    }
+
+    #[test]
+    fn parses_markdown_frontmatter_psv_and_semicolon_csv() {
+        let md = build_rich_preview_for_file(
+            "post.md",
+            "---\ntitle: Hello Clipvaz\ndate: 2026-12-29\n---\n\n# Body\nText",
+        )
+        .expect("md with frontmatter");
+        assert!(md.blocks.iter().any(|b| matches!(
+            b,
+            PreviewBlock::KeyValue { key, value, accent: true }
+                if key == "title" && value == "Hello Clipvaz"
+        )));
+        assert!(md.blocks.iter().any(|b| matches!(b, PreviewBlock::Divider)));
+
+        let psv = build_rich_preview_for_file("data.psv", "id|name\n1|alice\n2|bob").expect("psv");
+        assert_eq!(psv.kind, RichPreviewKind::Csv);
+
+        let semi =
+            build_rich_preview_for_file("excel.csv", "id;name\n1;alice\n2;bob").expect("semi csv");
+        assert_eq!(semi.kind, RichPreviewKind::Csv);
     }
 }

@@ -49,25 +49,12 @@ pub(crate) fn is_symlink_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Computes total direct file bytes inside `dir` (returns `0` if missing/unreadable).
-pub(crate) fn dir_disk_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
-}
-
 /// Removes an add-on directory without ever following symlinks.
 pub(crate) fn remove_addon_dir_safely(
     dir: &Path,
     err_msg: &'static str,
 ) -> Result<u64, std::io::Error> {
-    let freed = dir_disk_bytes(dir);
+    let freed = crate::os_artifacts::dir_disk_bytes_recursive(dir);
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
@@ -272,33 +259,51 @@ pub fn unique_staging_dir(dest_dir: &Path) -> PathBuf {
 }
 
 /// Verifies `manifest.json` inside `staging_dir` **fail-closed**:
-/// - Returns `Err(())` if `manifest.json` is missing, unreadable, oversized, or empty.
-/// - Rejects relative paths containing `..`, `/`, or `\`.
-/// - Verifies every declared file's BLAKE3 digest matches case-insensitively.
+/// - Rejects symlinks for both `manifest.json` and declared files.
+/// - Reads `manifest.json` bounded to `MAX_MANIFEST_BYTES` (no metadata/read TOCTOU).
+/// - Streams BLAKE3 hashes in 64 KiB chunks instead of loading entire model files into RAM.
 pub fn verify_staging_manifest(staging_dir: &Path) -> Result<(), ()> {
+    use std::io::Read;
+    if is_symlink_dir(staging_dir) {
+        return Err(());
+    }
     let manifest_path = staging_dir.join("manifest.json");
-    if !manifest_path.is_file() {
+    let meta = fs::symlink_metadata(&manifest_path).map_err(|_| ())?;
+    if !meta.file_type().is_file() {
         return Err(());
     }
-    let meta = fs::metadata(&manifest_path).map_err(|_| ())?;
-    if meta.len() == 0 || meta.len() > MAX_MANIFEST_BYTES {
+    let file = fs::File::open(&manifest_path).map_err(|_| ())?;
+    let mut raw = Vec::new();
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| ())?;
+    if raw.is_empty() || raw.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(());
     }
-    let raw = fs::read(&manifest_path).map_err(|_| ())?;
     let manifest: PackManifest = serde_json::from_slice(&raw).map_err(|_| ())?;
     if manifest.files_blake3.is_empty() {
         return Err(());
     }
+    let mut buf = [0u8; 64 * 1024];
     for (rel, expected) in &manifest.files_blake3 {
-        if rel.is_empty() || rel.contains("..") || rel.contains('/') || rel.contains('\\') {
+        if !crate::os_artifacts::is_safe_flat_filename(rel) {
             return Err(());
         }
         let target = staging_dir.join(rel);
-        if !target.is_file() {
+        let tmeta = fs::symlink_metadata(&target).map_err(|_| ())?;
+        if !tmeta.file_type().is_file() {
             return Err(());
         }
-        let bytes = fs::read(&target).map_err(|_| ())?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
+        let mut f = fs::File::open(&target).map_err(|_| ())?;
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            let n = f.read(&mut buf).map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = hasher.finalize().to_hex().to_string();
         if !actual.eq_ignore_ascii_case(expected.trim()) {
             return Err(());
         }
@@ -315,23 +320,6 @@ pub fn worker_supports_ocr() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, Cursor, Read};
-
-    fn read_line_bounded<R: BufRead>(
-        reader: &mut R,
-        max_bytes: usize,
-    ) -> Result<Option<String>, ()> {
-        let mut buf = Vec::new();
-        let mut limited = Read::take(&mut *reader, (max_bytes as u64).saturating_add(1));
-        let n = limited.read_until(b'\n', &mut buf).map_err(|_| ())?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if buf.len() > max_bytes {
-            return Err(());
-        }
-        String::from_utf8(buf).map(Some).map_err(|_| ())
-    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -410,16 +398,5 @@ mod tests {
     fn unique_staging_dir_differs_across_attempts() {
         let base = PathBuf::from("C:\\tmp\\pack");
         assert_ne!(unique_staging_dir(&base), unique_staging_dir(&base));
-    }
-
-    #[test]
-    fn read_line_bounded_rejects_oversized_line() {
-        let mut cur = Cursor::new(b"abcdef\n".to_vec());
-        assert!(read_line_bounded(&mut cur, 4).is_err());
-        let mut ok = Cursor::new(b"hi\n".to_vec());
-        assert_eq!(
-            read_line_bounded(&mut ok, 4).unwrap().as_deref(),
-            Some("hi\n")
-        );
     }
 }

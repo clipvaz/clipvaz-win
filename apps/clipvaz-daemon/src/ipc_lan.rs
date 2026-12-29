@@ -116,7 +116,7 @@ impl LanReceiveStaging {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let label: String = filename.chars().take(96).collect();
-        let preview = format_bytes_short(size);
+        let preview = clipvaz_core::file_list::format_file_size(size);
         self.items.push(StagedLanItem {
             dto: LanReceivedItemDto {
                 item_id: id,
@@ -158,16 +158,6 @@ fn compact_preview(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-fn format_bytes_short(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }
 
 pub(crate) fn status_reply(

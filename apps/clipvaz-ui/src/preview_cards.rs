@@ -1,4 +1,4 @@
-//! Wave 1 Smart Contextual Inspector cards for the right Preview Panel.
+//! Smart Contextual Inspector cards for the right Preview Panel.
 //! Pure resolvers (`TextStats`, `ValueCardCell`, `TableConvertFmt`, `FileCardInfo`) stay
 //! zero-Win32 so every card rule is deterministically unit-tested.
 
@@ -127,10 +127,17 @@ pub fn resolve_value_cards(
             });
         }
         if let Ok(split) = apply_split_regional_tax(trimmed, region) {
+            let compact = split
+                .replace("DPP: ", "")
+                .replace(
+                    &format!(" ({:.0}%): ", region.effective_tax_rate_pct()),
+                    ": ",
+                )
+                .replace(" | ", " · ");
             out.push(ValueCardCell {
                 key: "fin_split_tax".to_owned(),
                 label: format!("Split {}", region.tax_name()),
-                display: truncate_preview(&split, 32),
+                display: truncate_preview(&compact, 38),
                 copy_value: split,
             });
         }
@@ -703,8 +710,9 @@ pub fn resolve_value_cards(
                 copy_value: ph.join("\n"),
             });
         }
-        // Space Remover / Collapse Spaces
-        if trimmed.contains("  ") || trimmed.contains('\t') {
+        // Space Remover / Collapse Spaces (never suggest on indented code blocks)
+        let is_code = clipvaz_core::code_highlight::detect_code_language(trimmed, None).is_some();
+        if !is_code && (trimmed.contains("  ") || trimmed.contains('\t')) {
             out.push(ValueCardCell {
                 key: "sp_collapse".to_owned(),
                 label: "Collapse Spaces".to_owned(),
@@ -763,14 +771,7 @@ fn current_utc_ymd() -> Option<(i32, u32, u32)> {
     Some((y as i32, m as u32, d as u32))
 }
 
-fn truncate_preview(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
+use clipvaz_core::truncate_ellipsis as truncate_preview;
 
 /// Output format switcher for the Tabular Converter Card (`TSV` / `CSV`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1071,7 +1072,7 @@ pub fn compute_harmony_scheme(rgb: u32, scheme: HarmonyScheme) -> Vec<(&'static 
     let shift = |deg: f64, dl: f64| {
         let nh = (h + deg).rem_euclid(360.0);
         let nl = (l + dl).clamp(0.08, 0.92);
-        clipvaz_core::role_tools::hsl_to_rgb_u32(nh, s, nl)
+        clipvaz_core::color::hsl_to_rgb_u32(nh, s, nl)
     };
     match scheme {
         HarmonyScheme::Complementary => vec![
@@ -1113,7 +1114,7 @@ pub fn compute_color_harmonies(rgb: u32) -> [(&'static str, u32); 5] {
     let (h, s, l) = rgb_to_hsl(rgb);
     let shift = |deg: f64| {
         let nh = (h + deg).rem_euclid(360.0);
-        clipvaz_core::role_tools::hsl_to_rgb_u32(nh, s, l)
+        clipvaz_core::color::hsl_to_rgb_u32(nh, s, l)
     };
     [
         ("Comp", shift(180.0)),
@@ -1216,7 +1217,7 @@ pub fn compute_bounded_line_diff(a: &str, b: &str) -> Vec<DiffLine> {
     out
 }
 
-/// Wave 3: Lightweight pure-Rust SVG visual metadata, safety report & optimization summary.
+/// Lightweight pure-Rust SVG visual metadata, safety report & optimization summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SvgCardInfo {
     pub dims_label: String,
@@ -1294,7 +1295,7 @@ fn extract_svg_attr<'a>(lower_svg: &'a str, attr: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// Wave 3: Regex literal inspector (`/pattern/flags`) backed by ReDoS-safe `BoundedRegex`.
+/// Regex literal inspector (`/pattern/flags`) backed by ReDoS-safe `BoundedRegex`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexCardInfo {
     pub pattern: String,
@@ -1365,7 +1366,7 @@ pub fn test_regex_sample(pattern: &str, sample: &str) -> Result<bool, &'static s
     Ok(re.is_match(sample))
 }
 
-/// Wave 3: CSS visual preview kind (smooth gradient or elevated box-shadow).
+/// CSS visual preview kind (smooth gradient or elevated box-shadow).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CssVisualKind {
     Gradient(u32, u32),
@@ -1391,7 +1392,7 @@ pub fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
     ((r.min(255)) << 16) | ((g.min(255)) << 8) | bl.min(255)
 }
 
-/// Interactive click targets registered while painting Wave 1, Wave 2 & Wave 3 Smart Cards.
+/// Interactive click targets registered while painting Smart Cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewCardAction {
     CopyValue {

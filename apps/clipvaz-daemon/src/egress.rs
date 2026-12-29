@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clipvaz_core::link_preview::{is_safe_public_preview_url, parse_http_url};
+use clipvaz_protocol::WireErrorCode;
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
@@ -85,6 +86,48 @@ pub enum EgressError {
     Io,
 }
 
+const PROGRESS_MIN_BYTES: u64 = 256 * 1024;
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Maps structured egress failures to stable IPC error codes (callers own UI copy).
+pub fn egress_error_to_wire_code(err: EgressError) -> WireErrorCode {
+    match err {
+        EgressError::TooLarge => WireErrorCode::LimitExceeded,
+        EgressError::HttpStatus(404) => WireErrorCode::NotFound,
+        EgressError::HttpStatus(403 | 429) => WireErrorCode::Busy,
+        EgressError::InvalidUrl | EgressError::BlockedHost | EgressError::TooManyRedirects => {
+            WireErrorCode::PermissionDenied
+        }
+        _ => WireErrorCode::Unavailable,
+    }
+}
+
+struct ProgressThrottle {
+    last_bytes: u64,
+    last_at: Instant,
+}
+
+impl ProgressThrottle {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_bytes: 0,
+            last_at: now,
+        }
+    }
+
+    fn should_emit(&mut self, bytes: u64, now: Instant) -> bool {
+        if bytes.saturating_sub(self.last_bytes) >= PROGRESS_MIN_BYTES
+            || now.duration_since(self.last_at) >= PROGRESS_MIN_INTERVAL
+        {
+            self.last_bytes = bytes;
+            self.last_at = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct WinHttpHandle(*mut core::ffi::c_void);
 
 impl Drop for WinHttpHandle {
@@ -128,11 +171,20 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_disallowed_ip(IpAddr::V4(v4));
             }
+            let segs = v6.segments();
+            let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_6to4 = segs[0] == 0x2002;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || is_ipv4_compat
+                || is_nat64
+                || is_site_local
+                || is_6to4
         }
     }
 }
@@ -174,7 +226,9 @@ fn resolve_redirect(current_url: &str, location: &str) -> Result<String, EgressE
     if loc.is_empty() {
         return Err(EgressError::InvalidUrl);
     }
-    if loc.starts_with("https://") || loc.starts_with("http://") {
+    if (loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+        || (loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://"))
+    {
         return Ok(loc.to_owned());
     }
     let (secure, host, port, cur_path) =
@@ -259,7 +313,11 @@ fn open_request(
         .saturating_duration_since(Instant::now())
         .as_millis()
         .min(u32::MAX as u128) as u32;
-    let rw_timeout = remaining_ms.clamp(250, policy.total_timeout_ms);
+    // Cap individual socket read/receive timeouts to 10s so cancellation stays responsive
+    // while total wall-clock `deadline` governs the overall transfer.
+    // Note: WinHTTP requires hostname (not raw IP) for TLS SNI/certificate verification;
+    // `validate_target_url` pre-checks DNS results against `is_disallowed_ip`.
+    let rw_timeout = remaining_ms.clamp(250, policy.total_timeout_ms.min(10_000));
     let conn_timeout = policy.connect_timeout_ms.min(rw_timeout);
 
     let agent = to_wide("Clipvaz/1.0");
@@ -349,15 +407,18 @@ fn open_request(
     }
     let mut status_code: u32 = 0;
     let mut status_len = std::mem::size_of::<u32>() as u32;
-    unsafe {
-        let _ = WinHttpQueryHeaders(
+    let status_ok = unsafe {
+        WinHttpQueryHeaders(
             req.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             null(),
             (&raw mut status_code).cast(),
             &raw mut status_len,
             null_mut(),
-        );
+        )
+    };
+    if status_ok == 0 || status_code == 0 {
+        return Err(EgressError::Io);
     }
     Ok((session, connect, req, status_code as u16))
 }
@@ -466,6 +527,7 @@ pub fn fetch_bounded(
 }
 
 /// Streams a GET download directly to `dest_part`, removing the partial file on any failure.
+/// Throttles `on_progress` updates (256 KiB or 80 ms) and always emits the final byte total.
 pub fn download_to_file(
     url: &str,
     dest_part: &Path,
@@ -475,15 +537,21 @@ pub fn download_to_file(
 ) -> Result<u64, EgressError> {
     let mut file = File::create(dest_part).map_err(|_| EgressError::Io)?;
     let mut written: u64 = 0;
+    let mut throttle = ProgressThrottle::new(Instant::now());
     let res = execute_get_with_redirects(url, policy, cancel, &mut |chunk| {
         file.write_all(chunk).map_err(|_| EgressError::Io)?;
         written += chunk.len() as u64;
-        on_progress(written);
+        if throttle.should_emit(written, Instant::now()) {
+            on_progress(written);
+        }
         Ok(())
     });
     drop(file);
     match res {
-        Ok(total) if total > 0 => Ok(total),
+        Ok(total) if total > 0 => {
+            on_progress(total);
+            Ok(total)
+        }
         Ok(_) => {
             let _ = fs::remove_file(dest_part);
             Err(EgressError::Io)
@@ -583,6 +651,10 @@ mod tests {
         assert!(is_disallowed_ip("::ffff:169.254.169.254".parse().unwrap()));
         assert!(!is_disallowed_ip("::ffff:93.184.216.34".parse().unwrap()));
         assert!(!is_disallowed_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_disallowed_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_ip("fec0::1".parse().unwrap()));
+        assert!(is_disallowed_ip("2002:7f00:1::".parse().unwrap()));
     }
 
     #[test]
@@ -599,6 +671,10 @@ mod tests {
             resolve_redirect("https://example.com/a/b/file", "next").unwrap(),
             "https://example.com/a/b/next"
         );
+        assert_eq!(
+            resolve_redirect("https://example.com/a", "HTTPS://cdn.example.com/x").unwrap(),
+            "HTTPS://cdn.example.com/x"
+        );
         assert!(resolve_redirect("https://example.com/", "https://bad.com/\r\n").is_err());
     }
 
@@ -607,5 +683,36 @@ mod tests {
         assert!(EgressPolicy::preview_get(96 * 1024).truncate_on_limit);
         assert!(!EgressPolicy::download_pack(1024, 5_000).truncate_on_limit);
         assert!(!EgressPolicy::ai_post(false).truncate_on_limit);
+    }
+
+    #[test]
+    fn egress_error_mapping_and_progress_throttle_work() {
+        assert_eq!(
+            egress_error_to_wire_code(EgressError::TooLarge),
+            WireErrorCode::LimitExceeded
+        );
+        assert_eq!(
+            egress_error_to_wire_code(EgressError::HttpStatus(404)),
+            WireErrorCode::NotFound
+        );
+        assert_eq!(
+            egress_error_to_wire_code(EgressError::HttpStatus(429)),
+            WireErrorCode::Busy
+        );
+        assert_eq!(
+            egress_error_to_wire_code(EgressError::BlockedHost),
+            WireErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            egress_error_to_wire_code(EgressError::TimedOut),
+            WireErrorCode::Unavailable
+        );
+
+        let t0 = Instant::now();
+        let mut throttle = ProgressThrottle::new(t0);
+        assert!(!throttle.should_emit(32 * 1024, t0 + Duration::from_millis(10)));
+        assert!(throttle.should_emit(256 * 1024, t0 + Duration::from_millis(10)));
+        assert!(!throttle.should_emit(256 * 1024 + 1024, t0 + Duration::from_millis(20)));
+        assert!(throttle.should_emit(256 * 1024 + 1024, t0 + Duration::from_millis(100)));
     }
 }

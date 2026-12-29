@@ -21,6 +21,7 @@ pub enum CommandAction {
     PickColor,
     SnipOcr,
     SnipImage,
+    LivePin,
     LanReceiveQr,
 }
 
@@ -258,6 +259,13 @@ fn eval_gt_command(cmd_raw: &str, rand: &[u8; 32], epoch_ms: u64) -> SearchComma
             is_sensitive: false,
             action: CommandAction::SnipImage,
         },
+        "pin" | "livepin" => SearchCommandResult {
+            title: "Pin Live Screen Region (Floating Window)".to_owned(),
+            subtitle: "Enter to drag a region of any window → live DWM floating sticker".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::LivePin,
+        },
         "receive" | "lan" => SearchCommandResult {
             title: "Receive from Phone".to_owned(),
             subtitle: "Enter to open in-window QR code for local Wi-Fi transfer".to_owned(),
@@ -397,6 +405,78 @@ fn eval_gt_command(cmd_raw: &str, rand: &[u8; 32], epoch_ms: u64) -> SearchComma
                 }
             }
         }
+        "sym" | "symbol" | "symbols" | "currency" => {
+            const SYMBOLS: &[(&str, &str, &str)] = &[
+                ("€", "euro eur currency", "Currency"),
+                ("£", "pound gbp sterling currency", "Currency"),
+                ("¥", "yen yuan jpy cny currency", "Currency"),
+                ("₩", "won krw currency", "Currency"),
+                ("₹", "rupee inr currency", "Currency"),
+                ("Rp", "rupiah idr currency", "Currency"),
+                ("°", "degree temp angle celsius", "Math"),
+                ("±", "plus minus pm math", "Math"),
+                ("×", "multiply times cross math", "Math"),
+                ("÷", "divide division math", "Math"),
+                ("≠", "not equal neq math", "Math"),
+                ("≤", "less equal lte math", "Math"),
+                ("≥", "greater equal gte math", "Math"),
+                ("—", "em dash typography", "Typography"),
+                ("–", "en dash typography", "Typography"),
+                ("…", "ellipsis dots typography", "Typography"),
+                ("“", "left quote open typography", "Typography"),
+                ("”", "right quote close typography", "Typography"),
+                ("→", "right arrow next", "Arrows"),
+                ("←", "left arrow prev back", "Arrows"),
+                ("↑", "up arrow", "Arrows"),
+                ("↓", "down arrow", "Arrows"),
+                ("✓", "check tick ok done", "Status"),
+                ("✗", "cross fail x error", "Status"),
+                ("⌘", "cmd command mac key", "Keys"),
+                ("⌥", "opt option alt key", "Keys"),
+            ];
+            let q = cmd_rest(cmd_raw).trim().to_ascii_lowercase();
+            if q.is_empty() {
+                SearchCommandResult {
+                    title: "€ £ ¥ ₩ ₹  ·  ° ± × ÷  ·  — … → ← ✓ ✗".to_owned(),
+                    subtitle: "Filter: /sym euro · arrow · math · check · dash".to_owned(),
+                    output: String::new(),
+                    is_sensitive: false,
+                    action: CommandAction::PasteText,
+                }
+            } else {
+                let hits: Vec<&(&str, &str, &str)> = SYMBOLS
+                    .iter()
+                    .filter(|(g, kw, cat)| {
+                        g.to_ascii_lowercase() == q
+                            || kw.contains(q.as_str())
+                            || cat.to_ascii_lowercase().contains(q.as_str())
+                    })
+                    .collect();
+                if let Some((glyph, _, cat)) = hits.first().copied() {
+                    let alt: Vec<&str> = hits.iter().skip(1).take(6).map(|(g, _, _)| *g).collect();
+                    let subtitle = if alt.is_empty() {
+                        format!("{cat} · Enter to paste {glyph}")
+                    } else {
+                        format!("{cat} · Also: {} · Enter to paste", alt.join(" "))
+                    };
+                    SearchCommandResult {
+                        title: format!("{glyph}   {cat}"),
+                        subtitle,
+                        output: (*glyph).to_owned(),
+                        is_sensitive: false,
+                        action: CommandAction::PasteText,
+                    }
+                } else {
+                    SearchCommandResult {
+                        title: format!("No symbol matching '{q}'"),
+                        subtitle: "Try: /sym euro, /sym arrow, /sym pm, /sym check".to_owned(),
+                        output: String::new(),
+                        is_sensitive: false,
+                        action: CommandAction::PasteText,
+                    }
+                }
+            }
+        }
         "unicode" | "uni" | "char" => {
             let rest = cmd_rest(cmd_raw);
             if let Some(info) = crate::type_registry::inspect_unicode_glyph(rest) {
@@ -530,11 +610,16 @@ fn eval_gt_command(cmd_raw: &str, rand: &[u8; 32], epoch_ms: u64) -> SearchComma
         "doy" => eval_doy_command(cmd_raw, epoch_ms),
         "date" => eval_date_calc_command(cmd_raw, epoch_ms),
         "datediff" => eval_date_diff_command(cmd_raw),
+        "?" | "help" => SearchCommandResult {
+            title: "Keyboard Shortcuts & Guide".to_owned(),
+            subtitle: "Clear / and type ? · Space preview · Tab switch tabs · Esc back".to_owned(),
+            output: String::new(),
+            is_sensitive: false,
+            action: CommandAction::PasteText,
+        },
         _ => SearchCommandResult {
             title: format!("Unknown command: /{cmd}"),
-            subtitle:
-                "Try: /uuid  /pass 20  /note  /date  /datediff  /doy  /chmod 755  /ip  /epoch"
-                    .to_owned(),
+            subtitle: "Try: /uuid  /pass 20  /note  /date  /ip  /epoch".to_owned(),
             output: String::new(),
             is_sensitive: false,
             action: CommandAction::PasteText,
@@ -2489,5 +2574,16 @@ mod tests {
         assert!(diff.output.contains("h, "));
         assert!(diff.subtitle.contains("anniversary"));
         assert!(diff.subtitle.contains("M"));
+
+        let euro = eval_search_bar_command("/sym euro", &seed, now_ms).unwrap();
+        assert_eq!(euro.output, "€");
+        let arrow = eval_search_bar_command("/sym arrow", &seed, now_ms).unwrap();
+        assert_eq!(arrow.output, "→");
+        let pm = eval_search_bar_command("/sym pm", &seed, now_ms).unwrap();
+        assert_eq!(pm.output, "±");
+        let overview = eval_search_bar_command("/sym", &seed, now_ms).unwrap();
+        assert!(overview.title.contains("€"));
+        let miss = eval_search_bar_command("/sym zzznotfound", &seed, now_ms).unwrap();
+        assert!(miss.output.is_empty());
     }
 }

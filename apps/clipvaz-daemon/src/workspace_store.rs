@@ -133,6 +133,7 @@ pub fn ensure_workspace_schema(conn: &mut Connection, now_ms: i64) -> Result<(),
     let has_note = table_has_column(conn, "clips", "note")?;
     let has_html = table_has_column(conn, "clips", "html_body")?;
     let has_pin_exp = table_has_column(conn, "clips", "pin_expires_ms")?;
+    let has_semantic_hint = table_has_column(conn, "clips", "semantic_hint")?;
 
     // SQLite ignores `PRAGMA foreign_keys = OFF` inside a transaction — toggle OUTSIDE!
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
@@ -188,6 +189,11 @@ pub fn ensure_workspace_schema(conn: &mut Connection, now_ms: i64) -> Result<(),
             } else {
                 "0"
             };
+            let hint_sel = if has_semantic_hint {
+                "semantic_hint"
+            } else {
+                "NULL"
+            };
             tx.execute_batch(&format!(
                 "DROP TABLE IF EXISTS clips_new;
                  CREATE TABLE clips_new (
@@ -206,17 +212,18 @@ pub fn ensure_workspace_schema(conn: &mut Connection, now_ms: i64) -> Result<(),
                      pin_expires_ms INTEGER,
                      workspace_id TEXT NOT NULL DEFAULT 'default' REFERENCES workspaces(id),
                      is_global INTEGER NOT NULL DEFAULT 0,
+                     semantic_hint TEXT,
                      UNIQUE(content_hash, workspace_id)
                  );
                  INSERT INTO clips_new(
                      id, kind, content_hash, preview, {body_ins_cols} pinned,
                      use_count, latest_ms, last_counted_ms, created_ms, is_sensitive,
-                     note, pin_expires_ms, workspace_id, is_global
+                     note, pin_expires_ms, workspace_id, is_global, semantic_hint
                  )
                  SELECT
                      id, kind, content_hash, preview, {body_sel_cols} pinned,
                      use_count, latest_ms, last_counted_ms, created_ms, is_sensitive,
-                     {note_sel}, {pin_exp_sel}, {ws_sel}, {glob_sel}
+                     {note_sel}, {pin_exp_sel}, {ws_sel}, {glob_sel}, {hint_sel}
                  FROM clips;
                  DROP TABLE clips;
                  ALTER TABLE clips_new RENAME TO clips;

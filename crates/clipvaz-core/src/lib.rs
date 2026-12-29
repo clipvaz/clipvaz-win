@@ -2,6 +2,7 @@
 //! Contains no Win32, UI, SQLite, networking, or async runtime dependencies.
 
 pub mod ai_adapter;
+pub mod cert_inspect;
 pub mod code_format;
 pub mod code_highlight;
 pub mod color;
@@ -107,6 +108,29 @@ pub fn bounded_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(max_bytes.min(s.len()))]
 }
 
+/// Truncates `s` to at most `max_chars` total Unicode scalar values, ending with `'…'` when clipped.
+pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out = fts_sanitize::truncate_utf8_chars(s, max_chars.saturating_sub(1)).to_owned();
+    out.push('…');
+    out
+}
+
+/// Truncates `s` to a `max_chars`-char prefix and appends `'…'` when clipped.
+pub fn truncate_ellipsis_after(s: &str, max_chars: usize) -> String {
+    let clipped = fts_sanitize::truncate_utf8_chars(s, max_chars);
+    if clipped.len() == s.len() {
+        s.to_owned()
+    } else {
+        format!("{clipped}…")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +144,20 @@ mod tests {
     fn revision_increments_and_rejects_overflow() {
         assert_eq!(Revision(0).next(), Some(Revision(1)));
         assert_eq!(Revision(u64::MAX).next(), None);
+    }
+
+    #[test]
+    fn truncate_helpers_preserve_budgets_and_utf8_boundaries() {
+        assert_eq!(truncate_ellipsis("", 5), "");
+        assert_eq!(truncate_ellipsis("hello", 0), "");
+        assert_eq!(truncate_ellipsis("hello", 5), "hello");
+        assert_eq!(truncate_ellipsis("hello world", 5), "hell…");
+        assert_eq!(truncate_ellipsis("🚀日本語テスト", 4), "🚀日本…");
+        assert_eq!(truncate_ellipsis_after("hello", 5), "hello");
+        assert_eq!(truncate_ellipsis_after("hello world", 5), "hello…");
+        assert_eq!(
+            truncate_ellipsis_after("👨‍👩‍👧‍👦🚀日本語テスト", 4),
+            "👨\u{200d}👩\u{200d}…"
+        );
     }
 }

@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clipvaz_core::smart_content::{SmartKind, detect_smart_kind};
+use clipvaz_core::smart_content::SmartKind;
 use clipvaz_protocol::WireClipKind;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -725,7 +725,7 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
         );
     }
 
-    if ctx.state.active_tab == ActiveTab::Templates {
+    if ctx.state.active_tab == ActiveTab::Templates && !ctx.state.templates.is_empty() {
         let new_rect = TabBarRects::compute(width, m, sec_top, active_cat, |v| ctx.dip(v)).save;
         canvas.rounded_bordered_alpha(
             new_rect,
@@ -764,6 +764,12 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                     0 => String::new(),
                     1 => "1 session".to_owned(),
                     n => format!("{n} sessions"),
+                }
+            } else if ctx.state.active_tab == ActiveTab::Templates {
+                match ctx.state.templates.len() {
+                    0 => String::new(),
+                    1 => "1 template".to_owned(),
+                    n => format!("{n} templates"),
                 }
             } else {
                 match ctx.state.items.len() {
@@ -1223,11 +1229,11 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 } else {
                     let is_top = ctx.is_session_top(sess.id);
                     let (glyph, color) = if is_top {
-                        ("\u{E898}", p.accent)
+                        ("\u{E718}", p.accent)
                     } else if is_active {
-                        ("\u{E898}", p.muted)
-                    } else {
                         ("\u{E8F1}", p.accent)
+                    } else {
+                        ("\u{E8F1}", p.muted)
                     };
                     canvas.text(
                         ctx.fonts.icon,
@@ -1241,7 +1247,7 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                         glyph,
                     );
                 }
-                let age = PopupState::format_relative_age(sess.updated_ms, now_ms);
+                let age = PopupState::format_relative_age_localized(sess.updated_ms, now_ms, is_id);
                 let meta = format!("{} clips · {age}", sess.clip_count);
                 let chevron_w = ctx.dip(16);
                 let chevron_rect = RECT {
@@ -1648,19 +1654,19 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
 
             let selected = ctx.state.selected_id == Some(item.id);
             let hovered = ctx.state.hover_id == Some(item.id);
-            let preview_engaged = ctx.preview_sel_chars > 0
-                || ctx.preview_dirty
+            let preview_engaged = ctx.preview.sel_chars > 0
+                || ctx.preview.dirty
                 || (!ctx.preview_edit_hwnd.is_null()
                     && unsafe { GetFocus() } == ctx.preview_edit_hwnd);
 
             let is_active =
                 !preview_engaged && (hovered || (selected && ctx.state.hover_id.is_none()));
-            let is_preview_anchor = preview_engaged && ctx.preview_clip_id == Some(item.id);
+            let is_preview_anchor = preview_engaged && ctx.preview.clip_id == Some(item.id);
             let is_image_row = (item.kind == WireClipKind::Image || is_image_file_clip(item))
                 && !ctx.state.privacy_blur
                 && !item.is_sensitive;
             let allow_pin_ui = ctx.state.active_session.is_none();
-            let age = PopupState::format_relative_age(item.latest_ms, now_ms);
+            let age = PopupState::format_relative_age_localized(item.latest_ms, now_ms, is_id);
 
             // Modern airy borderless list: active row gets a clean Fluent 2 translucent highlight;
             // inactive rows sit flush on Smoked/Frosted Acrylic separated by a crisp 1px bottom hairline.
@@ -1812,52 +1818,20 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 continue;
             }
 
-            // Left icon column: Favorite star button (hover/favorited), live color swatch, math/CSV glyph, or app icon.
+            // Left icon column: read single-pass cached display bundle (zero parsing in WM_PAINT).
             let icon_pad_x = ctx.dip(10);
-            let smart = if !ctx.state.privacy_blur && !item.is_sensitive {
-                detect_smart_kind(&item.preview)
+            let row_disp = if !ctx.state.privacy_blur && !item.is_sensitive {
+                Some(ctx.row_display_for(item, now_ms))
             } else {
                 None
             };
-            let math_answer = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::rich_preview::evaluate_math_preview(&item.preview)
-            } else {
-                None
-            };
-            let num_stats = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && item.kind != WireClipKind::FileList
-                && math_answer.is_none()
-            {
-                clipvaz_core::role_tools::compute_number_list_stats(&item.preview)
-            } else {
-                None
-            };
-            let tz_conv = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && item.kind != WireClipKind::FileList
-                && math_answer.is_none()
-                && num_stats.is_none()
-            {
-                clipvaz_core::mini_tools::detect_timezone_conversion(
-                    &item.preview,
-                    ctx.local_tz_offset_mins,
-                    &ctx.local_tz_label,
-                )
-            } else {
-                None
-            };
-            let csv_dims = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::rich_preview::csv_dimensions(&item.preview)
-            } else {
-                None
-            };
+            let smart = row_disp.as_ref().and_then(|d| d.analysis.smart_kind);
+            let math_answer = row_disp.as_ref().and_then(|d| d.math_answer.as_deref());
+            let has_num_stats = row_disp.as_ref().is_some_and(|d| d.has_num_stats);
+            let num_stats = has_num_stats.then_some(());
+            let tz_conv = row_disp.as_ref().and_then(|d| d.tz_conv.as_deref());
+            let has_unit_sub = row_disp.as_ref().is_some_and(|d| d.unit_sub.is_some());
+            let csv_dims = row_disp.as_ref().and_then(|d| d.csv_dims);
             let is_csv_file = item.kind == WireClipKind::FileList
                 && item
                     .preview
@@ -1866,26 +1840,11 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                     .unwrap_or("")
                     .to_ascii_lowercase()
                     .ends_with(".csv");
-            let code_lang = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && math_answer.is_none()
-                && csv_dims.is_none()
-                && !is_csv_file
-                && !matches!(
-                    smart,
-                    Some(SmartKind::HexColor(_) | SmartKind::Url | SmartKind::Email)
-                ) {
-                if item.kind == WireClipKind::FileList {
-                    clipvaz_core::code_highlight::lang_from_filename(&item.preview)
-                } else {
-                    clipvaz_core::code_highlight::detect_code_language(&item.preview, None)
-                }
-            } else {
-                None
-            };
-            let color_rgb_val = (!ctx.state.privacy_blur && !item.is_sensitive)
-                .then(|| clipvaz_core::role_tools::parse_any_color_rgb(&item.preview))
-                .flatten();
+            let code_lang = row_disp
+                .as_ref()
+                .and_then(|d| d.analysis.code_lang)
+                .filter(|_| math_answer.is_none() && csv_dims.is_none() && !is_csv_file);
+            let color_rgb_val = row_disp.as_ref().and_then(|d| d.analysis.color_rgb);
             let url_raw = if !ctx.state.privacy_blur
                 && !item.is_sensitive
                 && smart == Some(SmartKind::Url)
@@ -2070,6 +2029,30 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                     },
                     "\u{E80A}",
                 );
+            } else if url_raw.is_some() {
+                canvas.text(
+                    ctx.fonts.icon,
+                    p.accent,
+                    RECT {
+                        left: row_rect.left + icon_pad_x,
+                        top: row_rect.top,
+                        right: row_rect.left + ctx.dip(28),
+                        bottom: row_rect.bottom,
+                    },
+                    "\u{E71B}",
+                );
+            } else if has_unit_sub {
+                canvas.text(
+                    ctx.fonts.icon,
+                    p.accent,
+                    RECT {
+                        left: row_rect.left + icon_pad_x,
+                        top: row_rect.top,
+                        right: row_rect.left + ctx.dip(28),
+                        bottom: row_rect.bottom,
+                    },
+                    "\u{E9CA}",
+                );
             } else if let Some(lang) = code_lang {
                 let bw = ctx.dip(22);
                 let bh = ctx.dip(15);
@@ -2147,7 +2130,7 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                 let (hint_col, hint_lbl) = if is_term_warn {
                     (if ctx.dark { 0xfbbf24u32 } else { 0xd97706u32 }, "1-Line")
                 } else {
-                    (p.accent, "Paste")
+                    (p.accent, if is_id { "Tempel" } else { "Paste" })
                 };
                 if paste_rect.right - paste_rect.left >= ctx.dip(40) {
                     let chev_w = ctx.dip(12);
@@ -2207,122 +2190,20 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
             };
             let kind_tag = if item.is_sensitive {
                 "Sensitive"
+            } else if let Some(ref d) = row_disp {
+                d.kind_tag
             } else {
-                match item.kind {
-                    WireClipKind::FileList => {
-                        clipvaz_core::file_list::classify_file_badge(&item.preview)
-                    }
-                    WireClipKind::Table => "Table",
-                    WireClipKind::RichText => {
-                        clipvaz_core::rich_preview::classify_text_badge(&item.preview, true, false)
-                    }
-                    WireClipKind::Text => {
-                        clipvaz_core::rich_preview::classify_text_badge(&item.preview, false, false)
-                    }
-                    WireClipKind::Image => "Image",
-                }
+                "Plain Text"
             };
-            let jwt_sub = if !ctx.state.privacy_blur && !item.is_sensitive {
-                clipvaz_core::context_tools::jwt_expiry_subtext(&item.preview, now_ms / 1_000)
-            } else {
-                None
-            };
-            let cron_sub = if !ctx.state.privacy_blur
+            let jwt_sub = row_disp.as_ref().and_then(|d| d.jwt_sub.as_deref());
+            let cron_sub = row_disp.as_ref().and_then(|d| d.cron_sub.as_deref());
+            let ar_sub = row_disp.as_ref().and_then(|d| d.ar_sub.as_deref());
+            let ts_cross_sub = row_disp.as_ref().and_then(|d| d.ts_cross_sub.as_deref());
+            let dirty_sum_text = row_disp.as_ref().and_then(|d| d.dirty_sum_text.as_deref());
+            let fin_words_sub = row_disp.as_ref().and_then(|d| d.fin_words_sub.as_deref());
+            let unit_sub = row_disp.as_ref().and_then(|d| d.unit_sub.as_deref());
+            let (subline, subline_color) = if !ctx.state.privacy_blur
                 && !item.is_sensitive
-                && jwt_sub.is_none()
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::rich_preview::explain_cron_expr(&item.preview)
-            } else {
-                None
-            };
-            let ar_sub = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && jwt_sub.is_none()
-                && cron_sub.is_none()
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::context_tools::detect_aspect_ratio(&item.preview).map(|a| a.subtext())
-            } else {
-                None
-            };
-            let ts_cross_sub = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && jwt_sub.is_none()
-                && cron_sub.is_none()
-                && ar_sub.is_none()
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::context_tools::ulid_to_iso_utc(&item.preview)
-                    .map(|iso| format!("ID Date · {iso}"))
-                    .or_else(|| {
-                        clipvaz_core::context_tools::iso_to_unix_secs(&item.preview)
-                            .map(|u| format!("Timestamp: {u}"))
-                    })
-            } else {
-                None
-            };
-            let dirty_sum = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && num_stats.is_none()
-                && item.kind != WireClipKind::FileList
-            {
-                clipvaz_core::finance_tools::quick_sum_dirty_text(&item.preview)
-            } else {
-                None
-            };
-            let fin_words_sub = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && jwt_sub.is_none()
-                && cron_sub.is_none()
-                && ar_sub.is_none()
-                && ts_cross_sub.is_none()
-                && math_answer.is_none()
-                && tz_conv.is_none()
-                && num_stats.is_none()
-                && dirty_sum.is_none()
-                && item.kind != WireClipKind::FileList
-                && clipvaz_core::finance_tools::is_financial_number(&item.preview)
-            {
-                clipvaz_core::finance_tools::format_terbilang_for_region(
-                    &item.preview,
-                    ctx.finance_region,
-                )
-                .ok()
-            } else {
-                None
-            };
-            let unit_sub = if !ctx.state.privacy_blur
-                && !item.is_sensitive
-                && jwt_sub.is_none()
-                && cron_sub.is_none()
-                && ar_sub.is_none()
-                && ts_cross_sub.is_none()
-                && math_answer.is_none()
-                && tz_conv.is_none()
-                && num_stats.is_none()
-                && dirty_sum.is_none()
-                && fin_words_sub.is_none()
-                && item.kind != WireClipKind::FileList
-                && color_rgb_val.is_none()
-                && smart != Some(SmartKind::Url)
-            {
-                let trimmed_p = item.preview.trim();
-                let is_plain_int =
-                    !trimmed_p.is_empty() && trimmed_p.bytes().all(|b| b.is_ascii_digit());
-                if is_plain_int {
-                    None
-                } else {
-                    clipvaz_core::unit_engine::resolve_standalone_conversion(
-                        trimmed_p,
-                        ctx.unit_ctx,
-                    )
-                    .map(|b| b.inline_subtext)
-                }
-            } else {
-                None
-            };
-            let (subline, subline_color) = if !item.is_sensitive
                 && let Some(ref note) = item.note
                 && !note.trim().is_empty()
             {
@@ -2347,46 +2228,31 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
                     format!("File Match · {age}"),
                     Palette::success(is_dark_theme),
                 )
-            } else if let Some(ref jwt_s) = jwt_sub {
+            } else if let Some(jwt_s) = jwt_sub {
                 let col = if jwt_s.contains("Expired") {
                     Palette::warning(is_dark_theme)
                 } else {
                     p.accent
                 };
                 (format!("{jwt_s} · {age}"), col)
-            } else if let Some(ref cron_s) = cron_sub {
+            } else if let Some(cron_s) = cron_sub {
                 (format!("Schedule: {cron_s} · {age}"), p.accent)
-            } else if let Some(ref ar_s) = ar_sub {
+            } else if let Some(ar_s) = ar_sub {
                 (format!("{ar_s} · {age}"), p.accent)
-            } else if let Some(ref ts_s) = ts_cross_sub {
+            } else if let Some(ts_s) = ts_cross_sub {
                 (format!("{ts_s} · {age}"), p.accent)
-            } else if let Some(ref ans) = math_answer {
+            } else if let Some(ans) = math_answer {
                 (format!("{ans} · {age}"), p.accent)
-            } else if let Some(ref tz_str) = tz_conv {
+            } else if let Some(tz_str) = tz_conv {
                 (format!("{tz_str} · {age}"), p.accent)
-            } else if let Some(st) = num_stats {
-                let sum_s = clipvaz_core::role_tools::format_stat_number(st.sum);
-                let avg_s = clipvaz_core::role_tools::format_stat_number(st.avg);
-                (
-                    format!("Sum: {sum_s} · Avg: {avg_s} · {} nums · {age}", st.count),
-                    p.accent,
-                )
-            } else if let Some(ref ds) = dirty_sum {
-                let tot = if ds.has_rp {
-                    format!(
-                        "Rp {}",
-                        clipvaz_core::finance_tools::format_grouped_number(ds.total, true)
-                    )
-                } else {
-                    ctx.finance_region.format_money(ds.total)
-                };
-                (
-                    format!("Total: {tot} ({} items) · {age}", ds.count),
-                    p.accent,
-                )
-            } else if let Some(ref words) = fin_words_sub {
+            } else if let Some(ns_txt) = row_disp.as_ref().and_then(|d| d.num_stats_text.as_deref())
+            {
+                (format!("{ns_txt} · {age}"), p.accent)
+            } else if let Some(ds_txt) = dirty_sum_text {
+                (format!("{ds_txt} · {age}"), p.accent)
+            } else if let Some(words) = fin_words_sub {
                 (format!("{words} · {age}"), p.accent)
-            } else if let Some(ref usub) = unit_sub {
+            } else if let Some(usub) = unit_sub {
                 (format!("{usub} · {age}"), p.accent)
             } else if let Some((cols, rows)) = csv_dims {
                 let text = if item.use_count > 1 {
@@ -2636,12 +2502,15 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
             clipvaz_core::workspace::WorkspaceAccent::from_str_lossy(&w.accent_color).rgb_hex()
         })
         .unwrap_or(p.accent);
-    let dot_color = if ctx.presentation.active {
-        0x10B981
-    } else if show_ws_ui {
-        active_ws_accent
-    } else {
-        p.accent
+    let dot_color = match ctx.state.status {
+        PopupStatus::Connecting => 0xF59E0Bu32,
+        PopupStatus::Disconnected => p.muted,
+        PopupStatus::ProtocolMismatch | PopupStatus::Error(_) => 0xEF4444u32,
+        _ if ctx.state.capture == clipvaz_protocol::CaptureMode::Disabled => p.muted,
+        _ if ctx.state.paused_until_ms.is_some() => 0xF59E0Bu32,
+        _ if ctx.presentation.active => 0x10B981,
+        _ if show_ws_ui => active_ws_accent,
+        _ => p.accent,
     };
     let (pill_label, pill_fg, pill_has_chevron) = if ctx.state.notice.is_some()
         || !ctx.state.queue.is_empty()
@@ -2657,12 +2526,48 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
         (name.to_owned(), active_ws_accent, true)
     };
     let hints_right = width - m;
-    let hints_left = if ctx.state.status == PopupStatus::Ready {
-        let hint_items: &[(&str, &str, i32)] = if width < ctx.dip(315) {
-            &[("Paste", "↵", 18), ("", "Esc", 26)]
+    let hints_left = if ctx.state.notice.is_some() {
+        draw_footer_hint(
+            &mut canvas,
+            ctx,
+            footer_top,
+            height,
+            hints_right,
+            &[("", "Esc", 26)],
+        )
+    } else if has_ac_items {
+        let hint_items: &[(&str, &str, i32)] = if ctx.state.query.trim_start().starts_with('/') {
+            &[("Run", "↵", 18), ("", "Esc", 26)]
         } else {
-            &[("Paste", "↵", 18), ("Fav", "P", 18), ("", "Esc", 26)]
+            &[("Select", "↵", 18), ("", "Esc", 26)]
         };
+        draw_footer_hint(
+            &mut canvas,
+            ctx,
+            footer_top,
+            height,
+            hints_right,
+            hint_items,
+        )
+    } else if ctx.state.status == PopupStatus::Ready {
+        let hint_items: &[(&str, &str, i32)] =
+            if ctx.state.active_tab == ActiveTab::Sessions && ctx.state.active_session.is_none() {
+                if ctx.state.sessions.is_empty() {
+                    &[("", "Esc", 26)]
+                } else {
+                    &[("Open", "↵", 18), ("", "Esc", 26)]
+                }
+            } else if ctx.state.active_tab == ActiveTab::Templates {
+                if ctx.state.templates.is_empty() {
+                    &[("", "Esc", 26)]
+                } else {
+                    &[("Insert", "↵", 18), ("", "Esc", 26)]
+                }
+            } else if width < ctx.dip(315) {
+                &[("Paste", "↵", 18), ("", "Esc", 26)]
+            } else {
+                &[("Paste", "↵", 18), ("Fav", "P", 18), ("", "Esc", 26)]
+            };
         draw_footer_hint(
             &mut canvas,
             ctx,
@@ -2707,6 +2612,8 @@ pub(crate) fn paint_popup(ctx: &mut WindowCtx) {
     let text_max_right = if pill_has_chevron {
         ctx.dip(164)
             .min((max_left_edge - ctx.dip(15)).max(text_left))
+    } else if ctx.state.notice.is_some() {
+        max_left_edge
     } else {
         ctx.dip(180).min(max_left_edge)
     };
@@ -3130,11 +3037,11 @@ pub(crate) fn paint_rich_doc(
     footer_top: i32,
 ) {
     if doc.kind == clipvaz_core::rich_preview::RichPreviewKind::Color {
-        crate::preview_popover::paint_color_inspector(canvas, ctx, doc, w, footer_top);
+        crate::preview_inspectors::paint_color_inspector(canvas, ctx, doc, w, footer_top);
         return;
     }
     if doc.kind == clipvaz_core::rich_preview::RichPreviewKind::Url {
-        crate::preview_popover::paint_link_preview_card(canvas, ctx, w, content_top, footer_top);
+        crate::preview_inspectors::paint_link_preview_card(canvas, ctx, w, content_top, footer_top);
         return;
     }
     use clipvaz_core::rich_preview::{LineTone, PreviewBlock};
@@ -3142,7 +3049,7 @@ pub(crate) fn paint_rich_doc(
     let m = ctx.dip(12);
     let top_pad = content_top + ctx.dip(10);
     let viewport_h = (footer_top - content_top - ctx.dip(4)).max(16);
-    let scroll = ctx.preview_scroll_px.max(0);
+    let scroll = ctx.preview.scroll_px.max(0);
     let mut y = top_pad - scroll;
     let mut content_y = top_pad;
     let mut code_line_no: usize = 0;
@@ -3363,21 +3270,26 @@ pub(crate) fn paint_rich_doc(
                             text,
                         );
                     } else {
-                        // VS Code-style quiet line-number gutter + token-colored monospace spans.
-                        let gutter_w = ctx.dip(24);
-                        canvas.text_right(
-                            ctx.fonts.micro,
-                            p.subtle,
-                            RECT {
-                                left: m + ctx.dip(2),
-                                top: y,
-                                right: m + gutter_w,
-                                bottom: y + row_h,
-                            },
-                            &code_line_no.to_string(),
-                        );
+                        // VS Code-style quiet line-number gutter (Alt+L toggleable) + token-colored spans.
+                        let code_left = if ctx.preview_line_numbers {
+                            let gutter_w = ctx.dip(24);
+                            canvas.text_right(
+                                ctx.fonts.micro,
+                                p.subtle,
+                                RECT {
+                                    left: m + ctx.dip(2),
+                                    top: y,
+                                    right: m + gutter_w,
+                                    bottom: y + row_h,
+                                },
+                                &code_line_no.to_string(),
+                            );
+                            m + gutter_w + ctx.dip(8)
+                        } else {
+                            m + ctx.dip(6)
+                        };
                         let code_rc = RECT {
-                            left: m + gutter_w + ctx.dip(8),
+                            left: code_left,
                             top: y,
                             right: w - m - ctx.dip(4),
                             bottom: y + row_h,
@@ -3502,7 +3414,7 @@ pub(crate) fn paint_rich_doc(
     canvas.clear_clip_y();
     let total_h = content_y + ctx.dip(8);
     let max_scroll = (total_h - viewport_h).max(0);
-    ctx.preview_max_scroll_px.set(max_scroll);
+    ctx.preview.max_scroll_px.set(max_scroll);
 
     // Draw thin 3 DIP Fluent 2 scroll indicator ONLY when content overflows.
     if max_scroll > 0 {
@@ -3583,7 +3495,7 @@ fn draw_footer_hint(
         let label_w = if label.is_empty() {
             0
         } else {
-            ctx.dip((label.len() as i32 * 6).clamp(18, 38))
+            canvas.measure_text_width(ctx.fonts.micro, label) + ctx.dip(2)
         };
         if label_w > 0 {
             let label_left = right - label_w;

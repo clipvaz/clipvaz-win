@@ -122,6 +122,7 @@ impl RamSensitiveStore {
                 note: None,
                 workspace_id: e.workspace_id.clone(),
                 is_global: false,
+                semantic_hint: None,
             })
             .collect()
     }

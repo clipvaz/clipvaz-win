@@ -26,18 +26,21 @@ pub fn compute_selection_stats(items: &[&str]) -> Option<SelectionStats> {
     }
 
     if items.len() == 2
-        && let (Some(a), Some(b)) = (parse_color_rgb(items[0]), parse_color_rgb(items[1]))
+        && let (Some(a), Some(b)) = (
+            crate::color::parse_any_color_rgb(items[0]),
+            crate::color::parse_any_color_rgb(items[1]),
+        )
     {
-        let ratio = wcag_contrast_ratio(a, b);
-        let grade = if ratio >= 7.0 {
-            "AAA"
-        } else if ratio >= 4.5 {
-            "AA"
-        } else if ratio >= 3.0 {
-            "AA Large"
-        } else {
-            "Fail"
+        let unpack = |c: u32| {
+            (
+                ((c >> 16) & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c & 0xFF) as u8,
+            )
         };
+        let (a, b) = (unpack(a), unpack(b));
+        let ratio = wcag_contrast_ratio(a, b);
+        let grade = crate::color::wcag_grade(ratio);
         return Some(SelectionStats::WcagContrast {
             ratio,
             grade,
@@ -111,29 +114,6 @@ pub fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     let lb = crate::color::relative_luminance(b.0, b.1, b.2);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
-}
-
-fn parse_color_rgb(raw: &str) -> Option<(u8, u8, u8)> {
-    let s = raw.trim();
-    if let Some(rgb) = crate::color::parse_hex_rgb(s) {
-        return Some((
-            ((rgb >> 16) & 0xFF) as u8,
-            ((rgb >> 8) & 0xFF) as u8,
-            (rgb & 0xFF) as u8,
-        ));
-    }
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
-        let parts: Vec<u8> = inner
-            .split([',', ' '])
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| p.parse::<u8>().ok())
-            .collect();
-        if parts.len() == 3 {
-            return Some((parts[0], parts[1], parts[2]));
-        }
-    }
-    None
 }
 
 fn parse_numeric_item(raw: &str) -> Option<f64> {

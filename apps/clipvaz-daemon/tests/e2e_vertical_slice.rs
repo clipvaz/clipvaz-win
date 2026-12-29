@@ -1854,7 +1854,7 @@ fn e2e_webp_lossless_blob_and_explorer_webp_avif_preview_over_named_pipe() {
     else {
         panic!("expected HotkeySettings");
     };
-    assert_eq!(def_preset, "alt_v");
+    assert_eq!(def_preset, "win_v");
     let seq = client.seq();
     assert!(matches!(
         client
@@ -3904,8 +3904,8 @@ fn e2e_lan_receive_file_upload_preconnect_and_pause_error() {
 #[test]
 fn e2e_all_categories_and_category_actions() {
     use clipvaz_core::context_menu::{
-        MenuActionId, MenuClipContext, MenuClipKind, MenuEntryKind, MenuSection,
-        MenuSettingsContext, MenuTargetContext, resolve_context_menu,
+        MenuActionId, MenuClipContext, MenuEntryKind, MenuSection, MenuSettingsContext,
+        MenuTargetContext, resolve_context_menu,
     };
     use clipvaz_core::file_list::{FilePreviewCategory, classify_file_path};
     use clipvaz_core::rich_table::{
@@ -4113,7 +4113,7 @@ fn e2e_all_categories_and_category_actions() {
             panic!("expected body for clip {id}");
         };
         let ctx = MenuClipContext {
-            kind: MenuClipKind::Text,
+            kind: clipvaz_core::ClipKind::Text,
             text: &body,
             is_sensitive: false,
             is_pinned: false,
@@ -4214,7 +4214,7 @@ fn e2e_all_categories_and_category_actions() {
 
     // Missing file menu contains ONLY PastePathsAsText + Delete.
     let miss_ctx = MenuClipContext {
-        kind: MenuClipKind::FileList,
+        kind: clipvaz_core::ClipKind::FileList,
         text: "missing.pdf",
         is_sensitive: false,
         is_pinned: false,
@@ -5001,6 +5001,7 @@ fn e2e_quit_daemon_exits_gracefully_with_no_tray() {
     h.start_daemon();
     let mut client = h.connect();
 
+    // Reject sequence 0 through standard mutation admission.
     assert_eq!(
         client.send(Request::QuitDaemon { sequence: 0 }).reply,
         Reply::Error {
@@ -5026,4 +5027,934 @@ fn e2e_quit_daemon_exits_gracefully_with_no_tray() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn e2e_quicklook_patterns_utf16_truncation_encrypted_zip_and_ttc_over_named_pipe() {
+    let mut h = E2eHarness::new("ql-patterns");
+    h.start_daemon();
+    h.stop_daemon();
+    let dir = h.db_path.parent().expect("parent").join("ql_files");
+    std::fs::create_dir_all(&dir).expect("mkdir ql_files");
+
+    // 1. UTF-16 LE BOM text file (previously rejected by buf.contains(&0)).
+    let utf16_path = dir.join("unicode_log.txt");
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for u in "Clipvaz UTF-16 OK\r\nLine two".encode_utf16() {
+        utf16_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&utf16_path, &utf16_bytes).expect("write utf16");
+
+    // 2. Oversized UTF-8 text file (> 8 KiB) reports "(0 ~ 8 KB)" truncation suffix.
+    let big_txt_path = dir.join("large_notes.txt");
+    let big_content = "alpha line\n".repeat(1_200);
+    std::fs::write(&big_txt_path, big_content.as_bytes()).expect("write big txt");
+
+    // 3. Minimal ZIP with GP bit flag 0 (encrypted) set in Central Directory.
+    let enc_zip_path = dir.join("locked.zip");
+    {
+        const CD_SIG: u32 = 0x0201_4b50;
+        const EOCD_SIG: u32 = 0x0605_4b50;
+        let name = b"vault.txt";
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 22]);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_off = out.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&CD_SIG.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 4]);
+        cd.extend_from_slice(&0x0001u16.to_le_bytes()); // GP flag bit 0 = encrypted
+        cd.extend_from_slice(&[0u8; 10]);
+        cd.extend_from_slice(&64u32.to_le_bytes());
+        cd.extend_from_slice(&128u32.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 8]);
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name);
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(&enc_zip_path, &out).expect("write encrypted zip");
+    }
+
+    // 4. Minimal TrueType Collection (.ttc) wrapping one SFNT font with family "Clipvaz TTC".
+    let ttc_path = dir.join("collection.ttc");
+    {
+        let fam_utf16: Vec<u8> = "Clipvaz TTC"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&18u16.to_be_bytes());
+        name_tbl.extend_from_slice(&3u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&(fam_utf16.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&fam_utf16);
+
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        ttc.extend_from_slice(&16u32.to_be_bytes());
+        // SFNT at offset 16 (name table starts at 16 + 12 + 16 = 44)
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u16.to_be_bytes());
+        ttc.extend_from_slice(&[0u8; 6]);
+        ttc.extend_from_slice(b"name");
+        ttc.extend_from_slice(&0u32.to_be_bytes());
+        ttc.extend_from_slice(&44u32.to_be_bytes());
+        ttc.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        ttc.extend_from_slice(&name_tbl);
+        std::fs::write(&ttc_path, &ttc).expect("write ttc");
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).expect("open db");
+        for (idx, p) in [&utf16_path, &big_txt_path, &enc_zip_path, &ttc_path]
+            .iter()
+            .enumerate()
+        {
+            let s = p.to_string_lossy().into_owned();
+            let preview = p.file_name().unwrap().to_string_lossy().into_owned();
+            let hash = blake3::hash(s.as_bytes());
+            let ts = 1_700_000_010_000i64 + idx as i64;
+            conn.execute(
+                "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+                 VALUES('file_list', ?1, ?2, 0, 1, ?3, ?3, ?3, 0)",
+                rusqlite::params![hash.as_bytes().as_slice(), preview, ts],
+            )
+            .expect("insert file clip");
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+                rusqlite::params![cid, s],
+            )
+            .expect("insert file body");
+        }
+    }
+
+    h.start_daemon();
+    let mut client = PipeClient::connect_with_retry(&h.instance_key);
+
+    let Reply::ClipsPage { items } = client.send(Request::ListClips { limit: 10 }).reply else {
+        panic!("expected ClipsPage");
+    };
+    let id_utf16 = items
+        .iter()
+        .find(|i| i.preview == "unicode_log.txt")
+        .unwrap()
+        .id;
+    let id_big = items
+        .iter()
+        .find(|i| i.preview == "large_notes.txt")
+        .unwrap()
+        .id;
+    let id_zip = items.iter().find(|i| i.preview == "locked.zip").unwrap().id;
+    let id_ttc = items
+        .iter()
+        .find(|i| i.preview == "collection.ttc")
+        .unwrap()
+        .id;
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview { clip_id: id_utf16 })
+        .reply
+    else {
+        panic!("expected FilePreview for UTF-16 file");
+    };
+    assert!(
+        snippet.unwrap_or_default().contains("Clipvaz UTF-16 OK"),
+        "UTF-16 LE BOM text file must preview decoded text"
+    );
+
+    let Reply::FilePreview { summary, .. } = client
+        .send(Request::GetFilePreview { clip_id: id_big })
+        .reply
+    else {
+        panic!("expected FilePreview for large UTF-8 file");
+    };
+    assert!(
+        summary.contains("(0 ~ 8 KB)"),
+        "large text preview must show truncation range, got: {summary}"
+    );
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview { clip_id: id_zip })
+        .reply
+    else {
+        panic!("expected FilePreview for encrypted zip");
+    };
+    let ztext = snippet.unwrap_or_default();
+    assert!(ztext.contains("*encrypted"), "got: {ztext}");
+    assert!(ztext.contains("vault.txt*"), "got: {ztext}");
+
+    let Reply::FilePreview { summary, .. } = client
+        .send(Request::GetFilePreview { clip_id: id_ttc })
+        .reply
+    else {
+        panic!("expected FilePreview for collection.ttc");
+    };
+    assert!(
+        summary.contains("Font File · Clipvaz TTC"),
+        "TTC font preview must extract family name, got: {summary}"
+    );
+
+    drop(client);
+    h.stop_daemon();
+}
+
+#[test]
+fn e2e_hotkey_probe_over_named_pipe() {
+    let mut h = E2eHarness::new("hotkey-probe");
+    h.start_daemon();
+    let mut client = PipeClient::connect_with_retry(&h.instance_key);
+    let Reply::HotkeyConflicts { conflicted_presets } =
+        client.send(Request::ProbeHotkeyConflicts).reply
+    else {
+        panic!("expected Reply::HotkeyConflicts");
+    };
+    const VALID: [&str; 5] = [
+        "ctrl_shift_v",
+        "alt_v",
+        "ctrl_alt_v",
+        "win_shift_v",
+        "win_v",
+    ];
+    for p in &conflicted_presets {
+        assert!(
+            VALID.contains(&p.as_str()),
+            "unexpected preset returned by probe: {p}"
+        );
+    }
+    drop(client);
+    h.stop_daemon();
+}
+
+#[test]
+fn e2e_multi_file_stepping_and_reg_preview_over_named_pipe() {
+    let mut h = E2eHarness::new("multi-file-step");
+    h.start_daemon();
+    h.stop_daemon();
+    let dir = h.db_path.parent().expect("parent").join("step_files");
+    std::fs::create_dir_all(&dir).expect("mkdir step_files");
+    let f1 = dir.join("alpha.txt");
+    let f2 = dir.join("settings.reg");
+    std::fs::write(&f1, "First file contents").expect("write alpha");
+    let mut reg_utf16 = vec![0xFFu8, 0xFEu8];
+    for u in "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Demo]\r\n\"Flag\"=dword:00000001\r\n"
+        .encode_utf16()
+    {
+        reg_utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&f2, &reg_utf16).expect("write reg");
+
+    let joined = format!("{}\n{}", f1.to_string_lossy(), f2.to_string_lossy());
+    let cid = {
+        let conn = rusqlite::Connection::open(&h.db_path).expect("open db");
+        let hash = blake3::hash(joined.as_bytes());
+        let ts = 1_700_000_050_000i64;
+        conn.execute(
+            "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+             VALUES('file_list', ?1, 'alpha.txt (+1 more)', 0, 1, ?2, ?2, ?2, 0)",
+            rusqlite::params![hash.as_bytes().as_slice(), ts],
+        )
+        .expect("insert multi-file clip");
+        let id = conn.last_insert_rowid() as u64;
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+            rusqlite::params![id as i64, joined],
+        )
+        .expect("insert body");
+        id
+    };
+
+    h.start_daemon();
+    let mut client = PipeClient::connect_with_retry(&h.instance_key);
+    let Reply::FilePreview {
+        summary: s0,
+        snippet: sn0,
+        file_count: fc0,
+        ..
+    } = client
+        .send(Request::GetFilePreviewAt {
+            clip_id: cid,
+            file_index: 0,
+        })
+        .reply
+    else {
+        panic!("expected FilePreview at index 0");
+    };
+    assert_eq!(fc0, 2);
+    assert!(s0.contains("(1/2)"), "got {s0}");
+    assert!(sn0.unwrap_or_default().contains("First file contents"));
+
+    let Reply::FilePreview {
+        summary: s1,
+        snippet: sn1,
+        file_count: fc1,
+        ..
+    } = client
+        .send(Request::GetFilePreviewAt {
+            clip_id: cid,
+            file_index: 1,
+        })
+        .reply
+    else {
+        panic!("expected FilePreview at index 1");
+    };
+    assert_eq!(fc1, 2);
+    assert!(s1.contains("Registry File"), "got {s1}");
+    assert!(s1.contains("(2/2)"), "got {s1}");
+    assert!(
+        sn1.unwrap_or_default()
+            .contains("HKEY_CURRENT_USER\\Software\\Demo")
+    );
+
+    // Out-of-bounds index clamps safely to the last file (no panic or error).
+    let Reply::FilePreview {
+        summary: s_oob,
+        file_count: fc_oob,
+        ..
+    } = client
+        .send(Request::GetFilePreviewAt {
+            clip_id: cid,
+            file_index: 99,
+        })
+        .reply
+    else {
+        panic!("expected clamped FilePreview");
+    };
+    assert_eq!(fc_oob, 2);
+    assert!(s_oob.contains("(2/2)"), "got {s_oob}");
+
+    drop(client);
+    h.stop_daemon();
+
+    // Negative cases: sensitive FileList denied & literal "(+2 more)" filename reports file_count == 1.
+    let (sens_id, deceptive_id) = {
+        let dir = h.db_path.parent().expect("parent").join("mf_neg");
+        std::fs::create_dir_all(&dir).expect("mkdir mf_neg");
+        let f_dec = dir.join("notes (+2 more).txt");
+        std::fs::write(&f_dec, "Only one file").expect("write dec");
+        let conn = rusqlite::Connection::open(&h.db_path).expect("open db");
+        let sid: i64 = conn
+            .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM clips", [], |r| {
+                r.get(0)
+            })
+            .expect("next id");
+        let sens_hash = blake3::hash(b"mf-sens");
+        conn.execute(
+            "INSERT INTO clips(id, kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive) \
+             VALUES(?1, 'file_list', ?2, 'secret.env', 0, 1, 1700000002, 1700000002, 1700000002, 1)",
+            rusqlite::params![sid, sens_hash.as_bytes().as_slice()],
+        )
+        .expect("insert sens clip");
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+            rusqlite::params![sid, f_dec.to_string_lossy().as_ref()],
+        )
+        .expect("insert sens body");
+        conn.execute(
+            "INSERT INTO clip_occurrences(clip_id, source_app, captured_ms) VALUES(?1, 'explorer.exe', 1700000002)",
+            rusqlite::params![sid],
+        )
+        .expect("insert sens occurrence");
+
+        let did = sid + 1;
+        let dec_hash = blake3::hash(b"mf-dec");
+        conn.execute(
+            "INSERT INTO clips(id, kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive) \
+             VALUES(?1, 'file_list', ?2, 'notes (+2 more).txt', 0, 1, 1700000003, 1700000003, 1700000003, 0)",
+            rusqlite::params![did, dec_hash.as_bytes().as_slice()],
+        )
+        .expect("insert dec clip");
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+            rusqlite::params![did, f_dec.to_string_lossy().as_ref()],
+        )
+        .expect("insert dec body");
+        conn.execute(
+            "INSERT INTO clip_occurrences(clip_id, source_app, captured_ms) VALUES(?1, 'explorer.exe', 1700000003)",
+            rusqlite::params![did],
+        )
+        .expect("insert dec occurrence");
+        (sid as u64, did as u64)
+    };
+    h.start_daemon();
+    let mut client = PipeClient::connect_with_retry(&h.instance_key);
+    assert!(matches!(
+        client
+            .send(Request::GetFilePreviewAt {
+                clip_id: sens_id,
+                file_index: 0,
+            })
+            .reply,
+        Reply::Error {
+            code: WireErrorCode::PermissionDenied
+        }
+    ));
+    let Reply::FilePreview {
+        summary: sd,
+        file_count: fcd,
+        ..
+    } = client
+        .send(Request::GetFilePreview {
+            clip_id: deceptive_id,
+        })
+        .reply
+    else {
+        panic!("expected FilePreview for single deceptive filename");
+    };
+    assert_eq!(fcd, 1, "summary={sd}");
+
+    drop(client);
+    h.stop_daemon();
+}
+
+#[test]
+fn e2e_quicklook_wave2_pe_zip_url_cert_and_psv_over_named_pipe() {
+    let mut h = E2eHarness::new("ql-wave2");
+    h.start_daemon();
+    h.stop_daemon();
+    let dir = h.db_path.parent().expect("parent").join("ql_w2");
+    std::fs::create_dir_all(&dir).expect("mkdir ql_w2");
+
+    // 1. Minimal synthetic PE32+ (x64 GUI, Signed=No)
+    let exe_path = dir.join("sample.exe");
+    {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // x64
+        pe[0x88..0x8C].copy_from_slice(&1_735_689_600u32.to_le_bytes()); // 2025-01-01
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[opt + 68..opt + 70].copy_from_slice(&2u16.to_le_bytes()); // GUI
+        std::fs::write(&exe_path, &pe).expect("write exe");
+    }
+
+    // 2. .url safe HTTPS shortcut vs unsafe javascript: shortcut
+    let safe_url_path = dir.join("docs.url");
+    std::fs::write(
+        &safe_url_path,
+        "[InternetShortcut]\r\nURL=https://example.com/guide\r\n",
+    )
+    .expect("write safe url");
+    let bad_url_path = dir.join("evil.url");
+    std::fs::write(
+        &bad_url_path,
+        "[InternetShortcut]\r\nURL=javascript:alert(1)\r\n",
+    )
+    .expect("write bad url");
+
+    // 3. .jar ZIP container with MS-DOS modified date
+    let jar_path = dir.join("lib.jar");
+    {
+        let name = b"META-INF/MANIFEST.MF";
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 22]);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_off = out.len() as u32;
+        let dos_date: u16 = ((2026 - 1980) << 9) | (12 << 5) | 29;
+        let dos_time: u16 = (8 << 11) | (15 << 5);
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 8]);
+        cd.extend_from_slice(&dos_time.to_le_bytes());
+        cd.extend_from_slice(&dos_date.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 4]);
+        cd.extend_from_slice(&10u32.to_le_bytes());
+        cd.extend_from_slice(&20u32.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 8]);
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name);
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(&jar_path, &out).expect("write jar");
+    }
+
+    // 4. .psv pipe-delimited file & sensitive .pem must remain blocked
+    let psv_path = dir.join("users.psv");
+    std::fs::write(&psv_path, "id|name\n1|alice\n2|bob\n").expect("write psv");
+    let pem_path = dir.join("secret.pem");
+    std::fs::write(
+        &pem_path,
+        "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+    )
+    .expect("write pem");
+    let crt_key_path = dir.join("leak.crt");
+    std::fs::write(
+        &crt_key_path,
+        "-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----",
+    )
+    .expect("write leak crt");
+    let utf16_url_path = dir.join("utf16.url");
+    {
+        let txt = "[InternetShortcut]\r\nURL=https://example.org/u16\r\n";
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for u in txt.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&utf16_url_path, &bytes).expect("write utf16 url");
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).expect("open db");
+        for (idx, p) in [
+            &exe_path,
+            &safe_url_path,
+            &bad_url_path,
+            &jar_path,
+            &psv_path,
+            &pem_path,
+            &crt_key_path,
+            &utf16_url_path,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let s = p.to_string_lossy().into_owned();
+            let preview = p.file_name().unwrap().to_string_lossy().into_owned();
+            let hash = blake3::hash(s.as_bytes());
+            let ts = 1_700_000_020_000i64 + idx as i64;
+            conn.execute(
+                "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+                 VALUES('file_list', ?1, ?2, 0, 1, ?3, ?3, ?3, 0)",
+                rusqlite::params![hash.as_bytes().as_slice(), preview, ts],
+            )
+            .expect("insert file clip");
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+                rusqlite::params![cid, s],
+            )
+            .expect("insert file body");
+        }
+    }
+
+    h.start_daemon();
+    let mut client = PipeClient::connect_with_retry(&h.instance_key);
+    let Reply::ClipsPage { items } = client.send(Request::ListClips { limit: 10 }).reply else {
+        panic!("expected ClipsPage");
+    };
+    let find_id = |name: &str| items.iter().find(|i| i.preview == name).unwrap().id;
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("sample.exe"),
+        })
+        .reply
+    else {
+        panic!("expected exe FilePreview");
+    };
+    let pe_text = snippet.unwrap_or_default();
+    assert!(pe_text.contains("Arch: x64"), "got: {pe_text}");
+    assert!(pe_text.contains("Subsystem: GUI"), "got: {pe_text}");
+    assert!(pe_text.contains("Built: 2025-01-01"), "got: {pe_text}");
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("docs.url"),
+        })
+        .reply
+    else {
+        panic!("expected safe url FilePreview");
+    };
+    assert_eq!(snippet.as_deref(), Some("https://example.com/guide"));
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("evil.url"),
+        })
+        .reply
+    else {
+        panic!("expected unsafe url FilePreview");
+    };
+    assert!(
+        snippet
+            .unwrap_or_default()
+            .contains("Unsafe shortcut target")
+    );
+
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("lib.jar"),
+        })
+        .reply
+    else {
+        panic!("expected jar FilePreview");
+    };
+    let jar_text = snippet.unwrap_or_default();
+    assert!(jar_text.contains("META-INF/MANIFEST.MF"), "got: {jar_text}");
+    assert!(jar_text.contains("2026-12-29 08:15"), "got: {jar_text}");
+
+    let Reply::FilePreview {
+        summary, snippet, ..
+    } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("users.psv"),
+        })
+        .reply
+    else {
+        panic!("expected psv FilePreview");
+    };
+    assert!(summary.contains("PSV File"), "got: {summary}");
+    assert!(snippet.unwrap_or_default().contains("1|alice"));
+
+    let Reply::FilePreview {
+        summary, snippet, ..
+    } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("secret.pem"),
+        })
+        .reply
+    else {
+        panic!("expected pem blocked FilePreview");
+    };
+    assert!(summary.contains("Sensitive File"), "got: {summary}");
+    assert!(snippet.unwrap_or_default().contains("hidden for security"));
+
+    // `.crt` containing RSA PRIVATE KEY must never leak raw key bytes.
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("leak.crt"),
+        })
+        .reply
+    else {
+        panic!("expected leak.crt FilePreview");
+    };
+    let leak_snip = snippet.unwrap_or_default();
+    assert!(!leak_snip.contains("SECRET"), "leaked key: {leak_snip}");
+
+    // UTF-16 LE `.url` shortcut resolves cleanly to safe HTTPS target.
+    let Reply::FilePreview { snippet, .. } = client
+        .send(Request::GetFilePreview {
+            clip_id: find_id("utf16.url"),
+        })
+        .reply
+    else {
+        panic!("expected utf16.url FilePreview");
+    };
+    assert_eq!(snippet.as_deref(), Some("https://example.org/u16"));
+
+    drop(client);
+    h.stop_daemon();
+}
+
+#[test]
+fn e2e_update_settings_and_fail_closed_apply() {
+    let mut h = E2eHarness::new("update_settings");
+    h.start_daemon();
+    let mut client = h.connect();
+
+    // 1. Default state is opt-in (auto_check_enabled = false) and Idle.
+    let Reply::UpdateStatus { status: init } = client.send(Request::GetUpdateStatus).reply else {
+        panic!("expected UpdateStatus");
+    };
+    assert_eq!(init.phase, clipvaz_protocol::UpdatePhase::Idle);
+    assert!(!init.auto_check_enabled);
+    assert_eq!(init.current_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(init.last_check_ms, 0);
+
+    // 2. Zero sequence is rejected with Conflict by admission tracker.
+    let Reply::Error { code } = client
+        .send(Request::SetAutoUpdateEnabled {
+            sequence: 0,
+            enabled: true,
+        })
+        .reply
+    else {
+        panic!("expected Error for zero sequence");
+    };
+    assert_eq!(code, WireErrorCode::Conflict);
+
+    // 3. Valid mutation persists, replays idempotently, and rejects conflicting reuse.
+    let Reply::UpdateStatus { status: enabled } = client
+        .send(Request::SetAutoUpdateEnabled {
+            sequence: 1,
+            enabled: true,
+        })
+        .reply
+    else {
+        panic!("expected UpdateStatus after enabling auto-update");
+    };
+    assert!(enabled.auto_check_enabled);
+
+    let Reply::UpdateStatus { status: replay } = client
+        .send(Request::SetAutoUpdateEnabled {
+            sequence: 1,
+            enabled: true,
+        })
+        .reply
+    else {
+        panic!("expected idempotent replay UpdateStatus");
+    };
+    assert!(replay.auto_check_enabled);
+
+    let Reply::Error { code } = client
+        .send(Request::SetAutoUpdateEnabled {
+            sequence: 1,
+            enabled: false,
+        })
+        .reply
+    else {
+        panic!("expected Conflict on mismatched sequence reuse");
+    };
+    assert_eq!(code, WireErrorCode::Conflict);
+
+    // 4. CancelUpdate is safe when idle.
+    let Reply::UpdateStatus { status: cancelled } = client.send(Request::CancelUpdate).reply else {
+        panic!("expected UpdateStatus from CancelUpdate");
+    };
+    assert!(cancelled.auto_check_enabled);
+
+    // 5. ApplyStagedUpdate fails closed when nothing is staged (daemon stays alive).
+    let Reply::Error { code } = client
+        .send(Request::ApplyStagedUpdate {
+            sequence: 2,
+            ui_pid: Some(std::process::id()),
+        })
+        .reply
+    else {
+        panic!("expected Conflict when applying without staged update");
+    };
+    assert_eq!(code, WireErrorCode::Conflict);
+
+    // 5b. ClearTempCache succeeds and triggers stale update staging cleanup cleanly.
+    let Reply::PruneOk { .. } = client.send(Request::ClearTempCache { sequence: 3 }).reply else {
+        panic!("expected PruneOk from ClearTempCache");
+    };
+
+    // 6. Auto-check preference survives daemon restart on the same DB.
+    drop(client);
+    h.stop_daemon();
+    h.start_daemon();
+    let mut client2 = h.connect();
+    let Reply::UpdateStatus { status: persisted } = client2.send(Request::GetUpdateStatus).reply
+    else {
+        panic!("expected persisted UpdateStatus after restart");
+    };
+    assert!(persisted.auto_check_enabled);
+
+    drop(client2);
+    h.stop_daemon();
+}
+
+#[test]
+fn probe_media_meta_reads_wav_duration_and_fails_closed_on_text_or_sensitive() {
+    let mut h = E2eHarness::new("probe-media-meta");
+    h.start_daemon();
+    h.stop_daemon();
+    let dir = h.db_path.parent().expect("db parent").join("media");
+    std::fs::create_dir_all(&dir).expect("create media dir");
+    let wav_path = dir.join("tone.wav");
+    // Minimal 1-second 16 kHz mono 16-bit PCM WAV header + silence.
+    let mut wav = Vec::with_capacity(44 + 32_000);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 32_000).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    wav.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.resize(44 + 32_000, 0);
+    std::fs::write(&wav_path, &wav).expect("write wav");
+
+    let pem_path = dir.join("secret.pem");
+    std::fs::write(
+        &pem_path,
+        "-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----",
+    )
+    .expect("write pem");
+
+    let (wav_id, pem_id, text_id);
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).expect("open db");
+        let wav_s = wav_path.to_string_lossy().into_owned();
+        let h1 = blake3::hash(wav_s.as_bytes());
+        conn.execute(
+            "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+             VALUES('file_list', ?1, 'tone.wav', 0, 1, 1700000030000, 1700000030000, 1700000030000, 0)",
+            rusqlite::params![h1.as_bytes().as_slice()],
+        )
+        .unwrap();
+        wav_id = conn.last_insert_rowid() as u64;
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+            rusqlite::params![wav_id as i64, wav_s],
+        )
+        .unwrap();
+
+        let pem_s = pem_path.to_string_lossy().into_owned();
+        let h2 = blake3::hash(pem_s.as_bytes());
+        conn.execute(
+            "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+             VALUES('file_list', ?1, 'secret.pem', 0, 1, 1700000030001, 1700000030001, 1700000030001, 0)",
+            rusqlite::params![h2.as_bytes().as_slice()],
+        )
+        .unwrap();
+        pem_id = conn.last_insert_rowid() as u64;
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, ?2, NULL)",
+            rusqlite::params![pem_id as i64, pem_s],
+        )
+        .unwrap();
+
+        let h3 = blake3::hash(b"hello");
+        conn.execute(
+            "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive)
+             VALUES('text', ?1, 'hello', 0, 1, 1700000030002, 1700000030002, 1700000030002, 0)",
+            rusqlite::params![h3.as_bytes().as_slice()],
+        )
+        .unwrap();
+        text_id = conn.last_insert_rowid() as u64;
+        conn.execute(
+            "INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(?1, 'hello', NULL)",
+            rusqlite::params![text_id as i64],
+        )
+        .unwrap();
+    }
+
+    h.start_daemon();
+    let mut client = h.connect();
+
+    let Reply::MediaMeta {
+        clip_id,
+        badge,
+        duration_ms,
+    } = client
+        .send(Request::ProbeMediaMeta { clip_id: wav_id })
+        .reply
+    else {
+        panic!("expected MediaMeta for wav");
+    };
+    assert_eq!(clip_id, wav_id);
+    assert_eq!(badge.as_deref(), Some("00:01 · 16 kHz · 256 kbps"));
+    assert_eq!(duration_ms, Some(1000));
+
+    let Reply::MediaMeta {
+        badge: pem_badge,
+        duration_ms: pem_dur,
+        ..
+    } = client
+        .send(Request::ProbeMediaMeta { clip_id: pem_id })
+        .reply
+    else {
+        panic!("expected empty MediaMeta for sensitive path");
+    };
+    assert!(pem_badge.is_none() && pem_dur.is_none());
+
+    let Reply::Error { code } = client
+        .send(Request::ProbeMediaMeta { clip_id: text_id })
+        .reply
+    else {
+        panic!("expected InvalidInput for non-FileList clip");
+    };
+    assert_eq!(code, WireErrorCode::InvalidInput);
+
+    drop(client);
+    h.stop_daemon();
+}
+
+#[test]
+fn list_clips_returns_semantic_hint_for_truncated_json_svg_and_redacts_sensitive() {
+    let mut h = E2eHarness::new("semantic_hint_ipc");
+    h.start_daemon();
+    let mut client = h.connect();
+
+    let items = vec!["\"abcdefghij\""; 20].join(",");
+    let long_json = format!("{{\"items\":[{items}],\"ok\":true}}");
+    let long_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">{}</svg>",
+        "<rect x=\"1\" y=\"1\" width=\"2\" height=\"2\" fill=\"#fff\"/>".repeat(6)
+    );
+    let json_id = h.seed_clip("placeholder json", "code.exe", 1_700_000_010_000);
+    let svg_id = h.seed_clip("placeholder svg", "figma.exe", 1_700_000_020_000);
+    let sens_id = h.seed_clip("placeholder sens", "keepass.exe", 1_700_000_030_000);
+
+    let seq = client.seq();
+    assert!(matches!(
+        client
+            .send(Request::UpdateClipBody {
+                sequence: seq,
+                clip_id: json_id,
+                body: long_json,
+            })
+            .reply,
+        Reply::MutationOk { .. }
+    ));
+    let seq = client.seq();
+    assert!(matches!(
+        client
+            .send(Request::UpdateClipBody {
+                sequence: seq,
+                clip_id: svg_id,
+                body: long_svg,
+            })
+            .reply,
+        Reply::MutationOk { .. }
+    ));
+    let seq = client.seq();
+    assert!(matches!(
+        client
+            .send(Request::UpdateClipBody {
+                sequence: seq,
+                clip_id: sens_id,
+                body: "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+                    .to_owned(),
+            })
+            .reply,
+        Reply::MutationOk { .. }
+    ));
+
+    let Reply::ClipsPage { items } = client.send(Request::ListClips { limit: 10 }).reply else {
+        panic!("expected ClipsPage");
+    };
+    let json_item = items.iter().find(|c| c.id == json_id).expect("json item");
+    assert_eq!(json_item.semantic_hint.as_deref(), Some("|JSON"));
+    let svg_item = items.iter().find(|c| c.id == svg_id).expect("svg item");
+    assert_eq!(svg_item.semantic_hint.as_deref(), Some("|SVG Vector"));
+    let sens_item = items.iter().find(|c| c.id == sens_id).expect("sens item");
+    assert_eq!(sens_item.semantic_hint, None);
+
+    drop(client);
+    h.stop_daemon();
 }

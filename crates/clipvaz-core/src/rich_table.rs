@@ -305,15 +305,19 @@ pub fn detect_tsv_table(text: &str) -> Option<TableData> {
     Some(TableData { rows, cols })
 }
 
-/// Parses RFC-4180-style CSV rows (must have `>= 2` rows and uniform `>= 2` columns).
-pub fn parse_csv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> {
+/// Parses RFC-4180-style delimited rows (must have `>= 2` rows and uniform `>= 2` columns).
+pub fn parse_delimited_rows_rfc4180(
+    input: &str,
+    delim: char,
+    max_rows: usize,
+) -> Option<Vec<Vec<String>>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for raw_line in input.lines().take(max_rows) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        if !line.contains(',') {
+        if !line.contains(delim) {
             return None;
         }
         let mut cells = Vec::new();
@@ -330,7 +334,7 @@ pub fn parse_csv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> 
                         in_quotes = !in_quotes;
                     }
                 }
-                ',' if !in_quotes => {
+                c if c == delim && !in_quotes => {
                     cells.push(cur.trim().to_owned());
                     cur.clear();
                 }
@@ -352,6 +356,21 @@ pub fn parse_csv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> 
         rows.push(cells);
     }
     if rows.len() >= 2 { Some(rows) } else { None }
+}
+
+/// Parses RFC-4180-style CSV rows (comma-separated).
+pub fn parse_csv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> {
+    parse_delimited_rows_rfc4180(input, ',', max_rows)
+}
+
+/// Parses semicolon-separated CSV rows (common Excel ID/EU locale exports).
+pub fn parse_semicolon_csv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> {
+    parse_delimited_rows_rfc4180(input, ';', max_rows)
+}
+
+/// Parses pipe-separated value (`.psv`) rows.
+pub fn parse_psv_rows(input: &str, max_rows: usize) -> Option<Vec<Vec<String>>> {
+    parse_delimited_rows_rfc4180(input, '|', max_rows)
 }
 
 /// Detects rectangular comma-separated CSV table data within bounded limits.

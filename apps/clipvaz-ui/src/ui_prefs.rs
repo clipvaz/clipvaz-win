@@ -29,6 +29,17 @@ pub struct UiPrefs {
     pub auto_blur_calls: bool,
     /// Whether the user has completed or skipped the in-window Quick Setup onboarding.
     pub onboarding_completed: bool,
+    /// Word wrap toggle for preview text/code editor (`Alt+Z`).
+    pub preview_word_wrap: bool,
+    /// Show quiet line-number gutter in rendered code previews (`Alt+L`).
+    pub preview_line_numbers: bool,
+    /// Optional per-category preview widths in DIP.
+    pub preview_width_code_dip: Option<u16>,
+    pub preview_width_table_dip: Option<u16>,
+    pub preview_width_image_dip: Option<u16>,
+    /// Persisted media preview preferences (`Loop` & `Volume 0..=1000`).
+    pub preview_media_loop: bool,
+    pub preview_media_volume: u16,
 }
 
 impl Default for UiPrefs {
@@ -43,6 +54,13 @@ impl Default for UiPrefs {
             hide_from_capture: true,
             auto_blur_calls: false,
             onboarding_completed: false,
+            preview_word_wrap: true,
+            preview_line_numbers: true,
+            preview_width_code_dip: None,
+            preview_width_table_dip: None,
+            preview_width_image_dip: None,
+            preview_media_loop: false,
+            preview_media_volume: 1000,
         }
     }
 }
@@ -162,6 +180,41 @@ pub fn parse_ui_prefs_ini(content: &str) -> UiPrefs {
                 "false" | "0" | "no" | "off" => prefs.onboarding_completed = false,
                 _ => {}
             },
+            "preview_word_wrap" => match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.preview_word_wrap = true,
+                "false" | "0" | "no" | "off" => prefs.preview_word_wrap = false,
+                _ => {}
+            },
+            "preview_line_numbers" => match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.preview_line_numbers = true,
+                "false" | "0" | "no" | "off" => prefs.preview_line_numbers = false,
+                _ => {}
+            },
+            "preview_width_code_dip" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    prefs.preview_width_code_dip = Some(clamp_preview_width_dip(parsed));
+                }
+            }
+            "preview_width_table_dip" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    prefs.preview_width_table_dip = Some(clamp_preview_width_dip(parsed));
+                }
+            }
+            "preview_width_image_dip" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    prefs.preview_width_image_dip = Some(clamp_preview_width_dip(parsed));
+                }
+            }
+            "preview_media_loop" => match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.preview_media_loop = true,
+                "false" | "0" | "no" | "off" => prefs.preview_media_loop = false,
+                _ => {}
+            },
+            "preview_media_volume" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    prefs.preview_media_volume = parsed.min(1000);
+                }
+            }
             _ => {}
         }
     }
@@ -174,8 +227,12 @@ pub fn serialize_ui_prefs_ini(prefs: &UiPrefs) -> String {
         .preview_width_dip
         .map(|w| clamp_preview_width_dip(w).to_string())
         .unwrap_or_else(|| "auto".to_owned());
+    let fmt_opt_w = |o: Option<u16>| {
+        o.map(|w| clamp_preview_width_dip(w).to_string())
+            .unwrap_or_else(|| "auto".to_owned())
+    };
     format!(
-        "ui_scale_pct={}\ndual_pane={}\ntop_session_ids={}\ntop_template_ids={}\npreview_width_dip={}\nsort_most_used={}\nhide_from_capture={}\nauto_blur_calls={}\nonboarding_completed={}\n",
+        "ui_scale_pct={}\ndual_pane={}\ntop_session_ids={}\ntop_template_ids={}\npreview_width_dip={}\nsort_most_used={}\nhide_from_capture={}\nauto_blur_calls={}\nonboarding_completed={}\npreview_word_wrap={}\npreview_line_numbers={}\npreview_width_code_dip={}\npreview_width_table_dip={}\npreview_width_image_dip={}\npreview_media_loop={}\npreview_media_volume={}\n",
         clamp_ui_scale(prefs.ui_scale_pct),
         prefs.dual_pane,
         format_id_list(&prefs.top_session_ids),
@@ -185,6 +242,13 @@ pub fn serialize_ui_prefs_ini(prefs: &UiPrefs) -> String {
         prefs.hide_from_capture,
         prefs.auto_blur_calls,
         prefs.onboarding_completed,
+        prefs.preview_word_wrap,
+        prefs.preview_line_numbers,
+        fmt_opt_w(prefs.preview_width_code_dip),
+        fmt_opt_w(prefs.preview_width_table_dip),
+        fmt_opt_w(prefs.preview_width_image_dip),
+        prefs.preview_media_loop,
+        prefs.preview_media_volume.min(1000),
     )
 }
 
@@ -263,6 +327,13 @@ mod tests {
                     hide_from_capture: dual,
                     auto_blur_calls: !dual,
                     onboarding_completed: dual,
+                    preview_word_wrap: !dual,
+                    preview_line_numbers: dual,
+                    preview_width_code_dip: if dual { Some(520) } else { None },
+                    preview_width_table_dip: None,
+                    preview_width_image_dip: if dual { Some(480) } else { None },
+                    preview_media_loop: dual,
+                    preview_media_volume: if dual { 640 } else { 1000 },
                 };
                 let raw = serialize_ui_prefs_ini(&prefs);
                 assert_eq!(parse_ui_prefs_ini(&raw), prefs);
@@ -273,14 +344,7 @@ mod tests {
             parse_ui_prefs_ini("ui_scale_pct=125\n"),
             UiPrefs {
                 ui_scale_pct: 125,
-                dual_pane: false,
-                top_session_ids: Vec::new(),
-                top_template_ids: Vec::new(),
-                preview_width_dip: None,
-                sort_most_used: false,
-                hide_from_capture: true,
-                auto_blur_calls: false,
-                onboarding_completed: false,
+                ..UiPrefs::default()
             }
         );
         // Empty, comments, unknown keys, corrupt values -> safe defaults.
@@ -294,32 +358,22 @@ mod tests {
                 "ui_scale_pct=abc\ndual_pane=maybe\ntop_session_ids=x,5,5,2\npreview_width_dip=bad\nsort_most_used=wat\n"
             ),
             UiPrefs {
-                ui_scale_pct: 100,
-                dual_pane: false,
                 top_session_ids: vec![5, 2],
-                top_template_ids: Vec::new(),
-                preview_width_dip: None,
-                sort_most_used: false,
-                hide_from_capture: true,
-                auto_blur_calls: false,
-                onboarding_completed: false,
+                ..UiPrefs::default()
             }
         );
         // Out-of-range numeric values are clamped.
         assert_eq!(
             parse_ui_prefs_ini(
-                "ui_scale_pct=40\ndual_pane=1\npreview_width_dip=50\nsort_most_used=1\n"
+                "ui_scale_pct=40\ndual_pane=1\npreview_width_dip=50\nsort_most_used=1\npreview_media_volume=9999\n"
             ),
             UiPrefs {
                 ui_scale_pct: 90,
                 dual_pane: true,
-                top_session_ids: Vec::new(),
-                top_template_ids: Vec::new(),
                 preview_width_dip: Some(PREVIEW_WIDTH_MIN_DIP),
                 sort_most_used: true,
-                hide_from_capture: true,
-                auto_blur_calls: false,
-                onboarding_completed: false,
+                preview_media_volume: 1000,
+                ..UiPrefs::default()
             }
         );
         assert_eq!(parse_ui_prefs_ini("ui_scale_pct=999\n").ui_scale_pct, 150);

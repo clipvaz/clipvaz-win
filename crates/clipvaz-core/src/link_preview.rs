@@ -117,10 +117,12 @@ pub fn parse_http_url(url: &str) -> Option<(bool, String, u16, String)> {
         return None;
     }
     let url = url.split('#').next().unwrap_or(url);
-    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
+    let (secure, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        (true, &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        (false, &url[7..])
     } else {
-        (false, url.strip_prefix("http://")?)
+        return None;
     };
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -212,7 +214,7 @@ pub fn parse_opengraph_html(page_url: &str, html: &str) -> LinkPreviewMeta {
                             og_site = Some(v);
                         }
                         "theme-color" if theme_color.is_none() => {
-                            theme_color = crate::role_tools::parse_any_color_rgb(&v);
+                            theme_color = crate::color::parse_any_color_rgb(&v);
                         }
                         _ => {}
                     }
@@ -235,9 +237,9 @@ pub fn parse_opengraph_html(page_url: &str, html: &str) -> LinkPreviewMeta {
 
     LinkPreviewMeta {
         url: page_url.trim().to_owned(),
-        site_name: truncate_chars(&site_name, 48),
-        title: truncate_chars(&collapse_ws(&title), 140),
-        description: truncate_chars(&collapse_ws(&description), 260),
+        site_name: crate::truncate_ellipsis_after(&site_name, 48),
+        title: crate::truncate_ellipsis_after(&collapse_ws(&title), 140),
+        description: crate::truncate_ellipsis_after(&collapse_ws(&description), 260),
         image_url: og_image.filter(|u| is_safe_public_preview_url(u)),
         theme_color,
     }
@@ -314,18 +316,6 @@ fn resolve_url(base_url: &str, target: &str) -> Option<String> {
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]

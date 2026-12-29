@@ -125,6 +125,8 @@ pub(crate) const OP_TAG_LAN_COMMIT_ALL: u16 = 68;
 pub(crate) const OP_TAG_LAN_DISCARD_ITEM: u16 = 69;
 pub(crate) const OP_TAG_REMOVE_FFMPEG_ADDON: u16 = 70;
 const OP_TAG_QUIT_DAEMON: u16 = 71;
+const OP_TAG_SET_AUTO_UPDATE_ENABLED: u16 = 72;
+const OP_TAG_APPLY_STAGED_UPDATE: u16 = 73;
 const MAX_PASTE_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -158,6 +160,7 @@ pub struct DaemonState {
     pub(crate) lan_share: crate::lan_share::LanShareManager,
     pub(crate) lan_staging: std::sync::Arc<Mutex<crate::ipc_lan::LanReceiveStaging>>,
     pub(crate) convert_jobs: Mutex<crate::convert::ConvertJobRegistry>,
+    pub(crate) updater: std::sync::Arc<crate::update_check::UpdateManager>,
     custom_blacklist: std::sync::RwLock<Vec<String>>,
     pub(crate) ignore_patterns: std::sync::Arc<std::sync::RwLock<Vec<String>>>,
     custom_ignored_formats: std::sync::RwLock<Vec<String>>,
@@ -194,6 +197,7 @@ impl DaemonState {
                 crate::ipc_lan::LanReceiveStaging::default(),
             )),
             convert_jobs: Mutex::new(crate::convert::ConvertJobRegistry::new()),
+            updater: crate::update_check::UpdateManager::new_default(),
             custom_blacklist: std::sync::RwLock::new(initial_blacklist),
             ignore_patterns: std::sync::Arc::new(std::sync::RwLock::new(initial_ignore_patterns)),
             custom_ignored_formats: std::sync::RwLock::new(initial_ignored_formats),
@@ -427,12 +431,62 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
+    pub fn get_autostart_initialized(&self) -> bool {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|s| s.get_autostart_initialized().ok())
+            .unwrap_or(false)
+    }
+
+    pub fn set_autostart_initialized(&self) {
+        if let Ok(mut s) = self.store.lock() {
+            let _ = s.set_autostart_initialized();
+        }
+    }
+
     pub fn get_hotkey_preset(&self) -> String {
         self.store
             .lock()
             .ok()
             .and_then(|s| s.get_hotkey_preset().ok())
-            .unwrap_or_else(|| "alt_v".to_owned())
+            .unwrap_or_else(|| {
+                clipvaz_protocol::HotkeyPreset::default()
+                    .as_slug()
+                    .to_owned()
+            })
+    }
+
+    /// Persists capture enabled state, updates atomics, advances revision, and refreshes tray.
+    pub fn apply_capture_enabled(&self, enabled: bool) -> Result<u64, WireErrorCode> {
+        self.store
+            .lock()
+            .map_err(|_| WireErrorCode::Unavailable)
+            .and_then(|mut s| {
+                s.set_capture_enabled(enabled)
+                    .map_err(|e| map_storage_error(&e))
+            })?;
+        self.capture_enabled.store(enabled, Ordering::Release);
+        let rev = self.advance_revision()?;
+        crate::tray::notify_refresh();
+        Ok(rev)
+    }
+
+    /// Applies a timed capture pause (`0` resumes), updates atomic, and refreshes tray.
+    fn set_paused_until_ms(&self, duration_secs: u64, now_ms: i64) {
+        let until = if duration_secs == 0 {
+            0
+        } else {
+            now_ms.saturating_add(duration_secs.min(86_400) as i64 * 1_000)
+        };
+        self.paused_until_ms.store(until, Ordering::Release);
+        crate::tray::notify_refresh();
+    }
+
+    /// Applies a timed capture pause (`0` resumes), advances revision, and refreshes tray.
+    pub fn apply_pause_secs(&self, duration_secs: u64, now_ms: i64) -> Result<u64, WireErrorCode> {
+        self.set_paused_until_ms(duration_secs, now_ms);
+        self.advance_revision()
     }
 
     pub fn get_locale(&self) -> String {
@@ -643,16 +697,51 @@ fn handle_connection(pipe: HANDLE, io_event: HANDLE, stop_event: HANDLE, state: 
                 }
             }
         };
-        if write_frame(&mut stream, &reply).is_err() {
-            return;
-        }
-        if matches!(req.request, Request::QuitDaemon { .. })
-            && matches!(reply.reply, Reply::MutationOk { .. })
-        {
+        let write_res = write_frame(&mut stream, &reply);
+        if should_shutdown_after_reply(&req.request, &reply.reply) {
+            if write_res.is_ok() {
+                drain_pipe_before_shutdown(pipe, io_event, 500);
+            }
             state.request_shutdown();
             return;
         }
+        if write_res.is_err() {
+            return;
+        }
     }
+}
+
+/// Gives the client up to `timeout_ms` to consume the final reply and close the pipe
+/// without blocking shutdown indefinitely on a frozen client.
+fn drain_pipe_before_shutdown(pipe: HANDLE, io_event: HANDLE, timeout_ms: u32) {
+    let _ = unsafe { ResetEvent(io_event) };
+    let mut ov = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    let mut scratch = [0u8; 1];
+    let mut read = 0u32;
+    let ok = unsafe { ReadFile(pipe, scratch.as_mut_ptr(), 1, &mut read, &mut ov) };
+    if ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        let wait = unsafe { WaitForMultipleObjects(1, &io_event, 0, timeout_ms) };
+        if wait != WAIT_OBJECT_0 {
+            unsafe {
+                CancelIoEx(pipe, &ov);
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(pipe, &ov, &mut ignored, 1);
+            }
+        }
+    }
+}
+
+pub(crate) fn should_shutdown_after_reply(req: &Request, reply: &Reply) -> bool {
+    (matches!(req, Request::QuitDaemon { .. }) && matches!(reply, Reply::MutationOk { .. }))
+        || (matches!(req, Request::ApplyStagedUpdate { .. })
+            && matches!(
+                reply,
+                Reply::UpdateStatus { status }
+                    if status.phase == clipvaz_protocol::UpdatePhase::Applying
+            ))
 }
 
 fn process_request(
@@ -870,22 +959,13 @@ fn process_request(
                     sequence: *sequence,
                     op_tag: OP_TAG_SET_CAPTURE,
                     fingerprint: fp,
-                    advance_rev: true,
+                    advance_rev: false,
                 },
                 tracker,
                 state,
                 |_rev, op_id| op_id,
                 |op_id| {
-                    state
-                        .store
-                        .lock()
-                        .map_err(|_| WireErrorCode::Unavailable)
-                        .and_then(|mut s| {
-                            s.set_capture_enabled(*enabled)
-                                .map_err(|e| map_storage_error(&e))
-                        })?;
-                    state.capture_enabled.store(*enabled, Ordering::Release);
-                    crate::tray::notify_refresh();
+                    state.apply_capture_enabled(*enabled)?;
                     Ok(op_id)
                 },
             ))
@@ -1146,17 +1226,11 @@ fn process_request(
                 state,
                 |_rev, op_id| op_id,
                 |operation_id| {
-                    let until = if *duration_secs == 0 {
-                        0
-                    } else {
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64;
-                        now_ms.saturating_add((*duration_secs).min(86_400) as i64 * 1_000)
-                    };
-                    state.paused_until_ms.store(until, Ordering::Release);
-                    crate::tray::notify_refresh();
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    state.set_paused_until_ms(*duration_secs, now_ms);
                     Ok(operation_id)
                 },
             ))
@@ -1353,12 +1427,20 @@ fn process_request(
                             | clipvaz_core::file_list::FilePreviewCategory::Model3D
                     ) {
                         let byte_len = std::fs::metadata(first).map(|m| m.len()).unwrap_or(0);
-                        crate::shell_thumb::extract_shell_thumbnail(
-                            std::path::Path::new(first),
-                            *max_width,
-                            *max_height,
-                        )
-                        .map(|t| (t, byte_len))
+                        let p = std::path::Path::new(first);
+                        crate::shell_thumb::extract_shell_thumbnail(p, *max_width, *max_height)
+                            .or_else(|| {
+                                if cat == clipvaz_core::file_list::FilePreviewCategory::Document {
+                                    crate::image_codec::extract_embedded_document_thumbnail(
+                                        p,
+                                        *max_width,
+                                        *max_height,
+                                    )
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|t| (t, byte_len))
                     } else {
                         None
                     };
@@ -1549,6 +1631,106 @@ fn process_request(
                             snippet: preview.snippet,
                             has_image_thumb: preview.has_image_thumb,
                             missing_count: preview.missing_count,
+                            file_count: u32::try_from(paths.len()).unwrap_or(u32::MAX),
+                        },
+                    )
+                }
+                Ok(Some(_)) => error(WireErrorCode::InvalidInput, nonce),
+                Ok(None) => error(WireErrorCode::NotFound, nonce),
+                Err(code) => error(code, nonce),
+            }
+        }
+        Request::ProbeMediaMeta { clip_id } => {
+            if is_ram_sensitive_id(*clip_id) {
+                return error(WireErrorCode::PermissionDenied, nonce);
+            }
+            let res = state
+                .store
+                .lock()
+                .map_err(|_| WireErrorCode::Unavailable)
+                .and_then(|s| {
+                    s.get_clip_payload(ClipId(*clip_id))
+                        .map_err(|e| map_storage_error(&e))
+                });
+            match res {
+                Ok(Some(
+                    ClipPayload::FileList {
+                        is_sensitive: true, ..
+                    }
+                    | ClipPayload::Text {
+                        is_sensitive: true, ..
+                    }
+                    | ClipPayload::RichText {
+                        is_sensitive: true, ..
+                    }
+                    | ClipPayload::Image {
+                        is_sensitive: true, ..
+                    },
+                )) => error(WireErrorCode::PermissionDenied, nonce),
+                Ok(Some(ClipPayload::FileList {
+                    paths,
+                    is_sensitive: false,
+                })) => {
+                    let (badge, duration_ms) = paths
+                        .first()
+                        .map(|p| crate::image_codec::probe_media_meta_path(p))
+                        .unwrap_or((None, None));
+                    reply_with(
+                        nonce,
+                        state.current_revision(),
+                        Reply::MediaMeta {
+                            clip_id: *clip_id,
+                            badge,
+                            duration_ms,
+                        },
+                    )
+                }
+                Ok(Some(_)) => error(WireErrorCode::InvalidInput, nonce),
+                Ok(None) => error(WireErrorCode::NotFound, nonce),
+                Err(code) => error(code, nonce),
+            }
+        }
+        Request::GetFilePreviewAt {
+            clip_id,
+            file_index,
+        } => {
+            if is_ram_sensitive_id(*clip_id) {
+                return error(WireErrorCode::PermissionDenied, nonce);
+            }
+            let res = state
+                .store
+                .lock()
+                .map_err(|_| WireErrorCode::Unavailable)
+                .and_then(|s| {
+                    s.get_clip_payload(ClipId(*clip_id))
+                        .map_err(|e| map_storage_error(&e))
+                });
+            match res {
+                Ok(Some(ClipPayload::FileList {
+                    is_sensitive: true, ..
+                })) => error(WireErrorCode::PermissionDenied, nonce),
+                Ok(Some(ClipPayload::FileList {
+                    paths,
+                    is_sensitive: false,
+                })) => {
+                    if paths.is_empty() {
+                        return error(WireErrorCode::NotFound, nonce);
+                    }
+                    let idx = (*file_index as usize).min(paths.len() - 1);
+                    let mut preview = crate::image_codec::build_file_preview(&paths[idx..idx + 1]);
+                    if paths.len() > 1 {
+                        preview.summary =
+                            format!("{} ({}/{})", preview.summary, idx + 1, paths.len());
+                    }
+                    reply_with(
+                        nonce,
+                        state.current_revision(),
+                        Reply::FilePreview {
+                            summary: preview.summary,
+                            snippet: preview.snippet,
+                            has_image_thumb: preview.has_image_thumb,
+                            missing_count: preview.missing_count,
+                            file_count: u32::try_from(paths.len()).unwrap_or(u32::MAX),
                         },
                     )
                 }
@@ -2231,7 +2413,9 @@ fn process_request(
                 .and_then(|s| {
                     let usage = s.get_storage_usage().map_err(|e| map_storage_error(&e))?;
                     let db_bytes = s.db_file_bytes();
-                    let temp_bytes = dir_size_bytes(&crate::convert::convert_tmp_dir());
+                    let temp_bytes = crate::os_artifacts::dir_disk_bytes_recursive(
+                        &crate::convert::convert_tmp_dir(),
+                    );
                     Ok((usage, db_bytes, temp_bytes))
                 });
             match res {
@@ -2308,7 +2492,10 @@ fn process_request(
                         return Err(WireErrorCode::Busy);
                     }
                     let temp_dir = crate::convert::convert_tmp_dir();
-                    let (removed_clips, freed_bytes) = clear_dir_contents(&temp_dir);
+                    let (mut removed_clips, mut freed_bytes) = clear_dir_contents(&temp_dir);
+                    let (upd_removed, upd_freed) = state.updater.cleanup_stale_staging_dirs(true);
+                    removed_clips = removed_clips.saturating_add(upd_removed);
+                    freed_bytes = freed_bytes.saturating_add(upd_freed);
                     Ok((operation_id, removed_clips, freed_bytes))
                 },
             );
@@ -2928,6 +3115,87 @@ fn process_request(
         Request::RemoveFfmpegAddon { sequence } => crate::ipc_convert::handle_remove_ffmpeg_addon(
             *sequence, tracker, state, reply_with, nonce,
         ),
+        Request::GetUpdateStatus => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::UpdateStatus {
+                status: state.updater.snapshot(&state.store),
+            },
+        ),
+        Request::SetAutoUpdateEnabled { sequence, enabled } => {
+            let fp = mutation_fingerprint(OP_TAG_SET_AUTO_UPDATE_ENABLED, u64::from(*enabled), 0);
+            match run_admitted_fallible(
+                AdmitSpec {
+                    sequence: *sequence,
+                    op_tag: OP_TAG_SET_AUTO_UPDATE_ENABLED,
+                    fingerprint: fp,
+                    advance_rev: false,
+                },
+                tracker,
+                state,
+                |_rev, _op| Ok(state.updater.snapshot(&state.store)),
+                |_op| {
+                    let mut store = state.store.lock().map_err(|_| WireErrorCode::Unavailable)?;
+                    store
+                        .set_auto_update_enabled(*enabled)
+                        .map_err(|_| WireErrorCode::Unavailable)?;
+                    drop(store);
+                    Ok(state.updater.snapshot(&state.store))
+                },
+            ) {
+                Ok((rev, status)) => reply_with(nonce, rev, Reply::UpdateStatus { status }),
+                Err(code) => error(code, nonce),
+            }
+        }
+        Request::CheckForUpdates => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::UpdateStatus {
+                status: state
+                    .updater
+                    .start_check(std::sync::Arc::clone(&state.store)),
+            },
+        ),
+        Request::StartUpdateDownload => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::UpdateStatus {
+                status: state.updater.start_download(&state.store),
+            },
+        ),
+        Request::CancelUpdate => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::UpdateStatus {
+                status: state.updater.cancel(&state.store),
+            },
+        ),
+        Request::ApplyStagedUpdate { sequence, ui_pid } => {
+            let fp = mutation_fingerprint(
+                OP_TAG_APPLY_STAGED_UPDATE,
+                u64::from(ui_pid.unwrap_or(0)),
+                0,
+            );
+            match run_admitted_fallible(
+                AdmitSpec {
+                    sequence: *sequence,
+                    op_tag: OP_TAG_APPLY_STAGED_UPDATE,
+                    fingerprint: fp,
+                    advance_rev: false,
+                },
+                tracker,
+                state,
+                |_rev, _op| Ok(state.updater.snapshot(&state.store)),
+                |_op| {
+                    state
+                        .updater
+                        .apply_staged(&state.store, state.has_stop_event(), *ui_pid)
+                },
+            ) {
+                Ok((rev, status)) => reply_with(nonce, rev, Reply::UpdateStatus { status }),
+                Err(code) => error(code, nonce),
+            }
+        }
         Request::ListWorkspaces => {
             crate::ipc_workspace::handle_list_workspaces(state, reply_with, nonce)
         }
@@ -3162,6 +3430,13 @@ fn process_request(
                 preset: state.get_hotkey_preset(),
                 win_v_override: crate::autostart::is_win_v_override_enabled(),
                 hotkey_conflict: crate::capture::is_hotkey_conflicted(),
+            },
+        ),
+        Request::ProbeHotkeyConflicts => reply_with(
+            nonce,
+            state.current_revision(),
+            Reply::HotkeyConflicts {
+                conflicted_presets: crate::capture::probe_hotkey_conflicts(),
             },
         ),
         Request::SetHotkeyPreset { sequence, preset } => {
@@ -3791,6 +4066,7 @@ pub(crate) fn summary_to_dto(row: ClipSummary) -> ClipSummaryDto {
         note: row.note,
         workspace_id: row.workspace_id,
         is_global: row.is_global,
+        semantic_hint: row.semantic_hint,
     }
 }
 
@@ -4204,26 +4480,10 @@ fn build_current_user_sd() -> Result<LocalSdGuard, IpcError> {
     Ok(LocalSdGuard(sd))
 }
 
-fn dir_size_bytes(dir: &std::path::Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if meta.is_file() {
-                Some(meta.len())
-            } else if meta.is_dir() {
-                Some(dir_size_bytes(&e.path()))
-            } else {
-                None
-            }
-        })
-        .sum()
-}
-
 fn clear_dir_contents(dir: &std::path::Path) -> (u64, u64) {
+    if crate::addon_installer::is_symlink_dir(dir) {
+        return (0, 0);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
     };
@@ -4231,16 +4491,20 @@ fn clear_dir_contents(dir: &std::path::Path) -> (u64, u64) {
     let mut freed = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() && std::fs::remove_file(&p).is_ok() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            let sz = crate::os_artifacts::dir_disk_bytes_recursive(&p);
+            if std::fs::remove_dir_all(&p).is_ok() {
                 removed += 1;
-                freed = freed.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                let sz = dir_size_bytes(&p);
-                if std::fs::remove_dir_all(&p).is_ok() {
-                    removed += 1;
-                    freed = freed.saturating_add(sz);
-                }
+                freed = freed.saturating_add(sz);
             }
         }
     }
@@ -5091,5 +5355,75 @@ mod tests {
         assert_eq!(map_pipe_error(232).kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(map_pipe_error(233).kind(), io::ErrorKind::UnexpectedEof);
         assert_ne!(map_pipe_error(5).kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn shutdown_after_reply_ignores_non_apply_update_status_replies() {
+        let applying = Reply::UpdateStatus {
+            status: clipvaz_protocol::UpdateStatusDto {
+                phase: clipvaz_protocol::UpdatePhase::Applying,
+                current_version: "0.1.2".to_owned(),
+                latest_version: Some("v0.1.3".to_owned()),
+                release_url: None,
+                install_kind: clipvaz_protocol::UpdateInstallKind::Portable,
+                auto_check_enabled: false,
+                last_check_ms: 0,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                error_code: None,
+                error_message: None,
+            },
+        };
+        assert!(!should_shutdown_after_reply(
+            &Request::GetUpdateStatus,
+            &applying
+        ));
+        assert!(should_shutdown_after_reply(
+            &Request::ApplyStagedUpdate {
+                sequence: 1,
+                ui_pid: None,
+            },
+            &applying
+        ));
+        assert!(should_shutdown_after_reply(
+            &Request::QuitDaemon { sequence: 1 },
+            &Reply::MutationOk { operation_id: 1 }
+        ));
+        assert!(!should_shutdown_after_reply(
+            &Request::ApplyStagedUpdate {
+                sequence: 1,
+                ui_pid: None,
+            },
+            &Reply::Error {
+                code: WireErrorCode::Conflict,
+            }
+        ));
+    }
+
+    #[test]
+    fn daemon_state_capture_and_pause_helpers_advance_revision() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipvaz_ipc_seam_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Store::open(&dir.join("history.db")).expect("open store");
+        let state = DaemonState::new(store);
+        let r0 = state.current_revision();
+        let r1 = state.apply_capture_enabled(true).expect("enable capture");
+        assert_eq!(r1, r0 + 1);
+        assert!(state.capture_enabled.load(Ordering::Acquire));
+
+        let r2 = state.apply_pause_secs(900, 1_000_000).expect("pause 15m");
+        assert_eq!(r2, r1 + 1);
+        assert_eq!(state.current_paused_until(1_000_000), Some(1_900_000));
+
+        let r3 = state.apply_pause_secs(0, 1_000_000).expect("resume");
+        assert_eq!(r3, r2 + 1);
+        assert_eq!(state.current_paused_until(1_000_000), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

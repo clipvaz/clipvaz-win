@@ -105,7 +105,9 @@ pub fn resolve_selection_actions(
                 is_accent: false,
             });
         }
-    } else if is_phone_selection(trimmed) && phone_to_whatsapp_url(trimmed).is_some() {
+    } else if crate::daily_tools::is_wa_eligible_phone(trimmed)
+        && phone_to_whatsapp_url(trimmed).is_some()
+    {
         out.push(SelectionAction {
             id: SelectionActionId::OpenWhatsApp,
             icon: "\u{E717}",
@@ -139,66 +141,62 @@ pub fn resolve_selection_actions(
             label: format!("= {}", first.display),
             is_accent: false,
         });
-    } else if let Some(SmartKind::HexColor(rgb)) = detect_smart_kind(trimmed) {
-        let tw = nearest_tailwind_color(rgb);
-        out.push(SelectionAction {
-            id: SelectionActionId::PasteComputed(tw.to_owned()),
-            icon: "\u{E790}",
-            label: tw.to_owned(),
-            is_accent: false,
-        });
-    } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Jwt)) {
-        out.push(SelectionAction {
-            id: SelectionActionId::DecodeJwt,
-            icon: "\u{E8D7}",
-            label: "Decode".to_owned(),
-            is_accent: false,
-        });
-    } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Json)) {
-        out.push(SelectionAction {
-            id: SelectionActionId::FormatJson,
-            icon: "\u{E943}",
-            label: "Pretty".to_owned(),
-            is_accent: false,
-        });
-    } else if matches!(detect_smart_kind(trimmed), Some(SmartKind::Base64)) {
-        out.push(SelectionAction {
-            id: SelectionActionId::DecodeBase64,
-            icon: "\u{E8D2}",
-            label: "Decode".to_owned(),
-            is_accent: false,
-        });
     } else {
-        out.push(SelectionAction {
-            id: SelectionActionId::Translate,
-            icon: "\u{E8C1}",
-            label: "Translate".to_owned(),
-            is_accent: false,
-        });
-        if can_qr {
-            out.push(SelectionAction {
-                id: SelectionActionId::ShowQr,
-                icon: "\u{ED14}",
-                label: "QR".to_owned(),
-                is_accent: false,
-            });
+        match detect_smart_kind(trimmed) {
+            Some(SmartKind::HexColor(rgb)) => {
+                let tw = nearest_tailwind_color(rgb);
+                out.push(SelectionAction {
+                    id: SelectionActionId::PasteComputed(tw.to_owned()),
+                    icon: "\u{E790}",
+                    label: tw.to_owned(),
+                    is_accent: false,
+                });
+            }
+            Some(SmartKind::Jwt) => {
+                out.push(SelectionAction {
+                    id: SelectionActionId::DecodeJwt,
+                    icon: "\u{E8D7}",
+                    label: "Decode".to_owned(),
+                    is_accent: false,
+                });
+            }
+            Some(SmartKind::Json) => {
+                out.push(SelectionAction {
+                    id: SelectionActionId::FormatJson,
+                    icon: "\u{E943}",
+                    label: "Pretty".to_owned(),
+                    is_accent: false,
+                });
+            }
+            Some(SmartKind::Base64) => {
+                out.push(SelectionAction {
+                    id: SelectionActionId::DecodeBase64,
+                    icon: "\u{E8D2}",
+                    label: "Decode".to_owned(),
+                    is_accent: false,
+                });
+            }
+            _ => {
+                out.push(SelectionAction {
+                    id: SelectionActionId::Translate,
+                    icon: "\u{E8C1}",
+                    label: "Translate".to_owned(),
+                    is_accent: false,
+                });
+                if can_qr {
+                    out.push(SelectionAction {
+                        id: SelectionActionId::ShowQr,
+                        icon: "\u{ED14}",
+                        label: "QR".to_owned(),
+                        is_accent: false,
+                    });
+                }
+            }
         }
     }
 
     out.truncate(MAX_SELECTION_BAR_ACTIONS);
     out
-}
-
-fn is_phone_selection(s: &str) -> bool {
-    if !s
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' '))
-    {
-        return false;
-    }
-    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
-    (10..=14).contains(&digits.len())
-        && (s.starts_with("+62") || digits.starts_with("08") || digits.starts_with("628"))
 }
 
 #[cfg(test)]

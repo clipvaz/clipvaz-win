@@ -1,5 +1,5 @@
 //! Pure-Rust contracts, parsers, WAV trim/split, and validation guards for the
-//! Lean Contextual File Converter (`Wave 1`: zero new external crates, zero IO).
+//! Lean Contextual File Converter (zero new external crates, zero IO).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -503,7 +503,7 @@ fn build_wav_file(info: &WavInfo, pcm: &[u8]) -> Vec<u8> {
     out
 }
 
-// ── Wave 3 Pure-Rust Converters & Header Inspectors (Zero New Crates, Zero IO) ──────────────
+// ── Pure-Rust Converters & Header Inspectors (Zero New Crates, Zero IO) ─────────────────────
 
 /// Lightweight header-only metadata extracted from WAV, FLAC, or MP3 files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -652,7 +652,7 @@ fn normalize_vtt_ts_to_srt(ts: &str) -> String {
 }
 
 /// Computes the byte offset where an ID3v2 prefix ends (`0` if absent). Returns `Err` if truncated.
-fn id3v2_header_len(bytes: &[u8]) -> Result<usize, ConvertError> {
+pub fn id3v2_header_len(bytes: &[u8]) -> Result<usize, ConvertError> {
     if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
         return Ok(0);
     }
@@ -674,6 +674,126 @@ fn id3v2_header_len(bytes: &[u8]) -> Result<usize, ConvertError> {
         return Err(ConvertError::InvalidAudioTag);
     }
     Ok(total)
+}
+
+/// Lightweight read-only ID3v2 text metadata (`TIT2`, `TPE1`, `TALB`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Id3v2Meta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+/// Parses bounded ID3v2.3 / ID3v2.4 text frames (`<= 128 KiB`) without external audio crates.
+pub fn parse_id3v2_text_meta(bytes: &[u8]) -> Option<Id3v2Meta> {
+    if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let version = bytes[3];
+    if version != 3 && version != 4 {
+        return None;
+    }
+    let tag_end = id3v2_header_len(bytes)
+        .ok()?
+        .min(bytes.len())
+        .min(128 * 1024);
+    let mut pos = 10usize;
+    let mut meta = Id3v2Meta::default();
+    let mut frames = 0usize;
+    while pos + 10 <= tag_end && frames < 64 {
+        frames += 1;
+        let id = &bytes[pos..pos + 4];
+        if id == [0, 0, 0, 0] {
+            break;
+        }
+        let sz = if version == 4 {
+            let s0 = bytes[pos + 4];
+            let s1 = bytes[pos + 5];
+            let s2 = bytes[pos + 6];
+            let s3 = bytes[pos + 7];
+            if (s0 | s1 | s2 | s3) & 0x80 != 0 {
+                break;
+            }
+            ((s0 as usize) << 21) | ((s1 as usize) << 14) | ((s2 as usize) << 7) | (s3 as usize)
+        } else {
+            u32::from_be_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize
+        };
+        let data_start = pos + 10;
+        let data_end = data_start.checked_add(sz)?;
+        if sz == 0 || data_end > tag_end {
+            break;
+        }
+        if matches!(id, b"TIT2" | b"TPE1" | b"TALB")
+            && let Some(val) = decode_id3_text_frame(&bytes[data_start..data_end])
+        {
+            match id {
+                b"TIT2" if meta.title.is_none() => meta.title = Some(val),
+                b"TPE1" if meta.artist.is_none() => meta.artist = Some(val),
+                b"TALB" if meta.album.is_none() => meta.album = Some(val),
+                _ => {}
+            }
+        }
+        pos = data_end;
+    }
+    if meta.title.is_some() || meta.artist.is_some() || meta.album.is_some() {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn decode_id3_text_frame(frame: &[u8]) -> Option<String> {
+    let (&enc, payload) = frame.split_first()?;
+    if payload.is_empty() || payload.len() > 2048 {
+        return None;
+    }
+    let decoded = match enc {
+        0 => payload.iter().map(|&b| b as char).collect::<String>(),
+        3 => String::from_utf8_lossy(payload).into_owned(),
+        1 => {
+            let (be, body) = if let Some(r) = payload.strip_prefix(&[0xFF, 0xFE]) {
+                (false, r)
+            } else if let Some(r) = payload.strip_prefix(&[0xFE, 0xFF]) {
+                (true, r)
+            } else {
+                (false, payload)
+            };
+            let units: Vec<u16> = body[..(body.len() & !1)]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| {
+                    if be {
+                        u16::from_be_bytes(p)
+                    } else {
+                        u16::from_le_bytes(p)
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        2 => {
+            let units: Vec<u16> = payload[..(payload.len() & !1)]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| u16::from_be_bytes(p))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => return None,
+    };
+    let clean = decoded.trim_matches('\0').trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
 }
 
 /// Losslessly strips ID3v2 prefix and trailing 128-byte ID3v1 `TAG` from MP3 bytes.

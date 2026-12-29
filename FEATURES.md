@@ -1,6 +1,6 @@
 # Clipvaz — Complete Feature Catalog
 
-All **144 verified user-facing features** implemented in Clipvaz for Windows 11 x64, organized by category.
+All **146 verified user-facing features** implemented in Clipvaz for Windows 11 x64, organized by category.
 
 > **Notes on optional features:**
 > - **Tier 3 Video / Audio actions** appear automatically only when `ffmpeg.exe` is available on `PATH`.
@@ -63,7 +63,7 @@ All **144 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 34 | **Sensitive Item RAM-Only Lifecycle & History Reclassification** | Sensitive secrets stay off disk; existing history can also be reclassified. |
 | 35 | **Encrypted Media Blobs (`AES-256-GCM` + `DPAPI`)** | Stored images/media are encrypted and bound to your Windows user account. |
 | 36 | **`PRAGMA secure_delete = ON`** | Overwrites freed SQLite pages when clips are deleted. |
-| 37 | **Privacy Blur Toggle (`B`)** | Blur the clipboard list immediately when someone looks at your screen. |
+| 37 | **Privacy Blur Toggle (`B`)** | Immediately masks clip contents, color swatches, semantic icons, and custom labels when someone looks at your screen. |
 | 38 | **Auto-Blur During Active Meeting Apps** | Automatically obscures history while Zoom, Teams, Meet, or similar apps run. |
 | 39 | **Hide Popup from Screen Capture (`SetWindowDisplayAffinity`)** | Prevents the Clipvaz window from appearing in screen shares or recordings. |
 | 40 | **Zero Telemetry & Zero Cloud Accounts** | All history stays local with no analytics, ads, or mandatory sign-in. |
@@ -103,7 +103,7 @@ All **144 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 67 | **Interactive Software-Rendered 3D Mesh Preview (`.stl`, `.obj`, `.glb`)** | Renders multi-primitive `.glb`, `.stl`, and `.obj` previews with drag-to-orbit, scroll zoom, mesh counts, and theme accent lighting (0 MB idle RAM). |
 | 68 | **Font Metadata Preview (`.ttf`, `.otf`)** | Inspects font family names and metadata without installing or opening font tools. |
 | 69 | **Wi-Fi QR Payload Inspector (`WIFI:T:WPA;...`)** | Displays SSID, encryption type, and connection details before joining. |
-| 70 | **PEM Certificate / Key Block Inspector** | Identifies `BEGIN CERTIFICATE` / `PRIVATE KEY` blocks cleanly for safe handling. |
+| 70 | **X.509 Public Certificate Inspector (`.cer`, `.crt`, `.der`, PEM)** | Parses Subject/Issuer CN, validity dates, serial, SHA-256 thumbprint, and SANs offline while strictly refusing `PRIVATE KEY` blocks. |
 | 71 | **vCard & iCalendar Inspector (`.vcf` / `.ics`)** | Summarizes contact cards and calendar events inline. |
 | 72 | **Smart Grab Chips (Long Text, 64 KB Cap)** | Extracts URLs, emails, phones, units, and currencies from long text *(off on sensitive items)*. |
 | 73 | **Custom Regex Smart Chip Rules** | Define your own regex patterns to surface domain-specific IDs or ticket codes as chips. |
@@ -214,9 +214,11 @@ All **144 verified user-facing features** implemented in Clipvaz for Windows 11 
 | 136 | **LAN QR Share (Send & Receive)** | Share over local Wi-Fi via ephemeral QR link (`180 s` TTL, extendable) with HTTP Range streaming for larger files. |
 | 137 | **Optional BYOK AI Adapter** | Opt-in Rewrite & Summary via OpenAI-compatible endpoints or local Ollama/LM Studio (`allow_private_ips` toggle); blocks sensitive items. |
 | 138 | **Daemon-Owned Bounded Egress** | All link previews, threat feeds, and AI requests enforce size/timeout limits with no open redirects. |
-| 139 | **Hotkey Preset Switcher & Recoverable `Win+V` Override** | Change the global popup shortcut in Settings; restore Windows' default `Win+V` cleanly on uninstall. |
-| 140 | **Launch at Windows Startup Toggle** | Opt in to automatic launch when signing into Windows (`HKCU\...\Run`). |
-| 141 | **Retention Policy, Storage Quota & Manual Prune** | Configure text/media retention days, max items, and MB quota with on-demand pruning. |
+| 139 | **Hotkey Preset Switcher & Default Reversible `Win+V` Hook** | Opens with `Win+V` by default via a reversible runtime `WH_KEYBOARD_LL` hook (no silent registry edits); cleanly unhooks on exit or preset switch. |
+| 140 | **Launch at Windows Startup Toggle (Default On)** | Enabled once on fresh first run (`HKCU\...\Run`, skipped in `--no-tray`/headless modes) and toggleable anytime in Onboarding or Settings. |
+| 141 | **Retention Policy, Storage Quota & Unlimited Text Option** | Configure text/media retention days (including **Unlimited** `0` days), max items, and MB quota with on-demand pruning. |
 | 142 | **Health Report, SQLite `VACUUM`, Repair FTS5 & Clear Cache** | Diagnose DB health, shrink database size, rebuild search indexes (`--repair-fts`), and clear temp files. |
 | 143 | **Encrypted Portable Backup & Config Pack Export/Import** | Move passphrase-encrypted history backups and settings cleanly between PCs. |
 | 144 | **Idle Memory Trim, Sleep/Wake Re-Verify, Headless CLI & MSI/Portable Packaging** | Frees SQLite caches on hide (`PRAGMA shrink_memory`), restores clipboard listening after sleep, supports scripted `--status`/`--list`/`--search`/`--instance`/`--db` modes, and ships as per-user WiX v5 MSI or portable ZIP with `SHA256SUMS.txt`. |
+| 145 | **Opt-In GitHub Releases Auto-Updater** | Check for updates manually or daily inside **Settings → Updates**, with bounded downloads, SHA-256 & PE integrity verification, cancel support, and safe staged replacement. |
+| 146 | **Complete Indonesian (`id`) UI Localization & Contextual Footer Hints** | Localizes tabs, search placeholders, relative ages, `Paste`/`Tempel` actions, and Settings header/General/Preferences/footer, with dynamic footer hints (`↵ Run`, `↵ Select`, `↵ Open`, `↵ Insert`). |

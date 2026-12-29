@@ -31,14 +31,17 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 use windows_sys::core::w;
 
@@ -138,7 +141,13 @@ unsafe extern "system" fn listener_wnd_proc(
                 let _ = UnregisterHotKey(hwnd, HOTKEY_POPUP_ID);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_PLAIN_PASTE_ID);
             }
+            uninstall_win_v_hook();
             apply_hotkey_registration(hwnd, wparam);
+            0
+        }
+        WM_APP_WIN_V_PRESSED => {
+            mask_win_key_tap();
+            spawn_ui_popup();
             0
         }
         WM_APP_REVERIFY_LISTENER => {
@@ -159,6 +168,7 @@ unsafe extern "system" fn listener_wnd_proc(
         }
         WM_CLOSE => {
             LISTENER_HWND.store(0, Ordering::Relaxed);
+            uninstall_win_v_hook();
             unsafe {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_POPUP_ID);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_PLAIN_PASTE_ID);
@@ -302,7 +312,152 @@ use clipvaz_protocol::{WM_APP_TRAY_MENU_OFFSET, WM_APP_WAKE_UI_OFFSET};
 const WM_APP_WAKE_UI: u32 = WM_APP + WM_APP_WAKE_UI_OFFSET;
 const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 2;
 const WM_APP_REVERIFY_LISTENER: u32 = WM_APP + 3;
+const WM_APP_WIN_V_PRESSED: u32 = WM_APP + 4;
 const WM_APP_TRAY_MENU: u32 = WM_APP + WM_APP_TRAY_MENU_OFFSET;
+
+static ALLOW_WIN_V_HOOK: AtomicBool = AtomicBool::new(false);
+static WIN_V_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether the daemon may install the reversible runtime `WH_KEYBOARD_LL` hook
+/// for default `Win+V` capture (`true` for interactive desktop runs, `false` for `--no-tray` tests).
+pub fn set_allow_win_v_hook(allow: bool) {
+    ALLOW_WIN_V_HOOK.store(allow, Ordering::Release);
+}
+
+thread_local! {
+    static WIN_V_HOOK: std::cell::Cell<HHOOK> = const { std::cell::Cell::new(null_mut()) };
+}
+
+/// Pure decision helper for the `<1 ms` opt-in `WH_KEYBOARD_LL` `Win+V` override hook (`NFR-10`).
+/// Returns `true` only for a real (non-injected) bare `Win+V` key-down (no Ctrl/Alt/Shift).
+const fn should_intercept_win_v(
+    msg: u32,
+    vk: u32,
+    flags: u32,
+    win_down: bool,
+    ctrl_down: bool,
+    alt_down: bool,
+    shift_down: bool,
+) -> bool {
+    if (flags & LLKHF_INJECTED) != 0 {
+        return false;
+    }
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    is_down && vk == b'V' as u32 && win_down && !ctrl_down && !alt_down && !shift_down
+}
+
+/// `<1 ms` opt-in low-level hook (`AC-08.3`, `NFR-10`): zero I/O, zero heap allocation, zero locks.
+unsafe extern "system" fn win_v_ll_hook_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && lparam != 0 {
+        let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam as u32;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_up
+            && (kb.vkCode == b'V' as u32
+                || kb.vkCode == VK_LWIN as u32
+                || kb.vkCode == VK_RWIN as u32)
+        {
+            WIN_V_HELD.store(false, Ordering::Release);
+        } else {
+            let win_down = unsafe {
+                GetAsyncKeyState(i32::from(VK_LWIN)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN)) < 0
+            };
+            let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
+            let alt_down = unsafe { GetAsyncKeyState(i32::from(VK_MENU)) < 0 };
+            let shift_down = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) < 0 };
+            if should_intercept_win_v(
+                msg, kb.vkCode, kb.flags, win_down, ctrl_down, alt_down, shift_down,
+            ) {
+                if !WIN_V_HELD.swap(true, Ordering::AcqRel) {
+                    let hwnd = LISTENER_HWND.load(Ordering::Relaxed);
+                    if hwnd != 0 {
+                        unsafe { PostMessageW(hwnd as HWND, WM_APP_WIN_V_PRESSED, 0, 0) };
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), n_code, wparam, lparam) }
+}
+
+fn install_win_v_hook() -> bool {
+    if WIN_V_HOOK_ACTIVE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let hook =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_v_ll_hook_proc), null_mut(), 0) };
+    if hook.is_null() {
+        return false;
+    }
+    WIN_V_HOOK.with(|slot| slot.set(hook));
+    WIN_V_HOOK_ACTIVE.store(true, Ordering::Release);
+    WIN_V_HELD.store(false, Ordering::Release);
+    true
+}
+
+fn uninstall_win_v_hook() {
+    WIN_V_HOOK.with(|slot| {
+        let hook = slot.replace(null_mut());
+        if !hook.is_null() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    });
+    WIN_V_HOOK_ACTIVE.store(false, Ordering::Release);
+    WIN_V_HELD.store(false, Ordering::Release);
+}
+
+/// Sends an unassigned virtual key (`0xE8`) on the listener thread (never inside the hook)
+/// so releasing `Win` after swallowing `Win+V` does not pop open the Windows Start menu.
+fn mask_win_key_tap() {
+    let win_still_down = unsafe {
+        GetAsyncKeyState(i32::from(VK_LWIN)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN)) < 0
+    };
+    if !win_still_down {
+        return;
+    }
+    const VK_MENU_MASK: u16 = 0xE8;
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU_MASK,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU_MASK,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
 
 static INSTANCE_KEY_SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -320,7 +475,7 @@ static HOTKEY_POPUP_CONFLICT: std::sync::atomic::AtomicBool =
 static HOTKEY_PLAIN_PASTE_CONFLICT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static HOTKEY_LAST_PRESET_CODE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(1);
+    std::sync::atomic::AtomicUsize::new(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HotkeyPlan {
@@ -330,57 +485,64 @@ struct HotkeyPlan {
     plain_paste_collides_with_popup: bool,
 }
 
-fn hotkey_preset_to_code(preset: &str) -> usize {
+fn preset_to_code(preset: clipvaz_protocol::HotkeyPreset) -> usize {
     match preset {
-        "ctrl_shift_v" => 0,
-        "alt_v" => 1,
-        "ctrl_alt_v" => 2,
-        "win_shift_v" => 3,
-        "win_v" => 4,
-        _ => 1,
+        clipvaz_protocol::HotkeyPreset::CtrlShiftV => 0,
+        clipvaz_protocol::HotkeyPreset::AltV => 1,
+        clipvaz_protocol::HotkeyPreset::CtrlAltV => 2,
+        clipvaz_protocol::HotkeyPreset::WinShiftV => 3,
+        clipvaz_protocol::HotkeyPreset::WinV => 4,
     }
 }
 
-fn resolve_hotkey_plan(code: usize) -> HotkeyPlan {
+fn code_to_preset(code: usize) -> clipvaz_protocol::HotkeyPreset {
     match code {
-        0 => HotkeyPlan {
-            popup_mods: MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            popup_label: "Ctrl+Shift+V",
-            register_plain_paste: false,
-            plain_paste_collides_with_popup: true,
-        },
-        2 => HotkeyPlan {
-            popup_mods: MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            popup_label: "Ctrl+Alt+V",
-            register_plain_paste: true,
-            plain_paste_collides_with_popup: false,
-        },
-        3 => HotkeyPlan {
-            popup_mods: MOD_WIN | MOD_SHIFT | MOD_NOREPEAT,
-            popup_label: "Win+Shift+V",
-            register_plain_paste: true,
-            plain_paste_collides_with_popup: false,
-        },
-        4 => HotkeyPlan {
-            popup_mods: MOD_WIN | MOD_NOREPEAT,
-            popup_label: "Win+V",
-            register_plain_paste: true,
-            plain_paste_collides_with_popup: false,
-        },
-        _ => HotkeyPlan {
-            popup_mods: MOD_ALT | MOD_NOREPEAT,
-            popup_label: "Alt+V",
-            register_plain_paste: true,
-            plain_paste_collides_with_popup: false,
-        },
+        0 => clipvaz_protocol::HotkeyPreset::CtrlShiftV,
+        1 => clipvaz_protocol::HotkeyPreset::AltV,
+        2 => clipvaz_protocol::HotkeyPreset::CtrlAltV,
+        3 => clipvaz_protocol::HotkeyPreset::WinShiftV,
+        _ => clipvaz_protocol::HotkeyPreset::WinV,
+    }
+}
+
+fn hotkey_preset_to_code(preset: &str) -> usize {
+    preset_to_code(clipvaz_protocol::HotkeyPreset::from_slug_or_default(preset))
+}
+
+fn resolve_hotkey_plan(code: usize) -> HotkeyPlan {
+    let preset = code_to_preset(code);
+    let popup_mods = match preset {
+        clipvaz_protocol::HotkeyPreset::CtrlShiftV => MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+        clipvaz_protocol::HotkeyPreset::AltV => MOD_ALT | MOD_NOREPEAT,
+        clipvaz_protocol::HotkeyPreset::CtrlAltV => MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+        clipvaz_protocol::HotkeyPreset::WinShiftV => MOD_WIN | MOD_SHIFT | MOD_NOREPEAT,
+        clipvaz_protocol::HotkeyPreset::WinV => MOD_WIN | MOD_NOREPEAT,
+    };
+    let collides = preset == clipvaz_protocol::HotkeyPreset::CtrlShiftV;
+    HotkeyPlan {
+        popup_mods,
+        popup_label: preset.label(),
+        register_plain_paste: !collides,
+        plain_paste_collides_with_popup: collides,
     }
 }
 
 fn apply_hotkey_registration(hwnd: HWND, code: usize) {
     let plan = resolve_hotkey_plan(code);
     HOTKEY_LAST_PRESET_CODE.store(code, Ordering::Relaxed);
-    let popup_ok =
+    let mut popup_ok =
         unsafe { RegisterHotKey(hwnd, HOTKEY_POPUP_ID, plan.popup_mods, b'V' as u32) != 0 };
+    // Instant default Win+V support (AC-08.3 / NFR-10): Explorer does not release Win+V
+    // without restarting explorer.exe, so use our <1 ms reversible WH_KEYBOARD_LL hook
+    // whenever allowed (interactive desktop runs or explicit registry override) with zero
+    // registry mutation and zero shell restart.
+    if !popup_ok
+        && code == 4
+        && (ALLOW_WIN_V_HOOK.load(Ordering::Acquire)
+            || crate::autostart::is_win_v_override_enabled())
+    {
+        popup_ok = install_win_v_hook();
+    }
     HOTKEY_POPUP_CONFLICT.store(!popup_ok, Ordering::Relaxed);
     if !popup_ok {
         eprintln!(
@@ -415,6 +577,61 @@ pub fn reload_global_hotkey(preset: &str) {
         let code = hotkey_preset_to_code(preset);
         unsafe { PostMessageW(raw as HWND, WM_APP_RELOAD_HOTKEY, code, 0) };
     }
+}
+
+const HOTKEY_PROBE_ID: i32 = 0x0FFF;
+
+const PROBED_HOTKEY_PRESETS: &[(&str, usize)] = &[
+    ("ctrl_shift_v", 0),
+    ("alt_v", 1),
+    ("ctrl_alt_v", 2),
+    ("win_shift_v", 3),
+];
+
+static HOTKEY_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Returns `true` when `Ctrl+Shift+V` is currently registered by Clipvaz itself
+/// as the Direct Plain Paste shortcut (so probing must NOT flag it as an external conflict).
+const fn is_self_owned_plain_paste(
+    probe_code: usize,
+    active_code: usize,
+    plain_conflict: bool,
+) -> bool {
+    probe_code == 0 && active_code != 0 && !plain_conflict
+}
+
+/// Probes each hotkey preset with a temporary `RegisterHotKey` on the calling thread,
+/// skipping unregistration of active Clipvaz shortcuts (PowerToys `HasConflictWithSystemHotkey`).
+pub fn probe_hotkey_conflicts() -> Vec<String> {
+    let _guard = HOTKEY_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let active_code = HOTKEY_LAST_PRESET_CODE.load(Ordering::Relaxed);
+    let active_conflict = HOTKEY_POPUP_CONFLICT.load(Ordering::Relaxed);
+    let plain_conflict = HOTKEY_PLAIN_PASTE_CONFLICT.load(Ordering::Relaxed);
+    let mut conflicts = Vec::new();
+    for &(name, code) in PROBED_HOTKEY_PRESETS {
+        if code == active_code {
+            if active_conflict {
+                conflicts.push(name.to_owned());
+            }
+            continue;
+        }
+        // Clipvaz itself holds Ctrl+Shift+V for Direct Plain Paste when active preset != ctrl_shift_v.
+        if is_self_owned_plain_paste(code, active_code, plain_conflict) {
+            continue;
+        }
+        let plan = resolve_hotkey_plan(code);
+        let ok = unsafe {
+            RegisterHotKey(null_mut(), HOTKEY_PROBE_ID, plan.popup_mods, b'V' as u32) != 0
+        };
+        if ok {
+            unsafe {
+                let _ = UnregisterHotKey(null_mut(), HOTKEY_PROBE_ID);
+            }
+        } else {
+            conflicts.push(name.to_owned());
+        }
+    }
+    conflicts
 }
 
 /// Returns true if either the popup or Direct Plain Paste hotkey failed registration (`NEG-28`).
@@ -472,36 +689,43 @@ fn find_ui_window(instance_key: &str) -> HWND {
     unsafe { FindWindowW(wide.as_ptr(), std::ptr::null()) }
 }
 
-/// Wakes an existing warm-hidden `clipvaz-ui` for `instance_key`, or spawns a fresh hidden child.
-pub(crate) fn spawn_ui_for_instance(instance_key: &str, extra_arg: Option<&str>) -> bool {
-    let existing = find_ui_window(instance_key);
-    if !existing.is_null() && extra_arg.is_none() {
-        let _ = unsafe { PostMessageW(existing, WM_APP_WAKE_UI, 0, 0) };
-        return true;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
+fn spawn_ui_command(
+    instance_key: &str,
+    args: &[&str],
+) -> Result<std::path::PathBuf, (std::path::PathBuf, i32)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| {
+        (
+            std::path::PathBuf::from("clipvaz-ui.exe"),
+            e.raw_os_error().unwrap_or(-1),
+        )
+    })?;
     let ui_exe = resolve_ui_exe_path(&exe, std::env::var_os("CLIPVAZ_UI_EXE").as_deref());
     let mut cmd = std::process::Command::new(&ui_exe);
-    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
-        cmd.arg("--instance").arg(instance_key);
-    }
-    if let Some(arg) = extra_arg {
-        cmd.arg(arg);
-    }
-    match cmd
+    cmd.args(clipvaz_protocol::instance_cli_args(instance_key));
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-    {
+        .map(|_| ui_exe.clone())
+        .map_err(|err| (ui_exe, err.raw_os_error().unwrap_or(-1)))
+}
+
+/// Wakes an existing warm-hidden `clipvaz-ui` for `instance_key`, or spawns a fresh hidden child.
+pub(crate) fn spawn_ui_for_instance(instance_key: &str, extra_arg: Option<&str>) -> bool {
+    // Fast path (< 0.1 ms): wake existing warm-hidden clipvaz-ui window for this instance.
+    let existing = find_ui_window(instance_key);
+    if !existing.is_null() && extra_arg.is_none() {
+        let _ = unsafe { PostMessageW(existing, WM_APP_WAKE_UI, 0, 0) };
+        return true;
+    }
+    let args: Vec<&str> = extra_arg.into_iter().collect();
+    match spawn_ui_command(instance_key, &args) {
         Ok(_) => true,
-        Err(err) => {
-            let os_code = err.raw_os_error().unwrap_or(-1);
+        Err((ui_exe, os_code)) => {
             eprintln!(
                 "clipvaz-daemon: failed to spawn clipvaz-ui (os_error={os_code}): {}",
                 ui_exe.display()
@@ -534,25 +758,9 @@ pub(crate) fn spawn_ui_tray_menu(instance_key: &str, x: i32, y: i32) -> TrayMenu
             return TrayMenuLaunch::WarmWoken;
         }
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return TrayMenuLaunch::Failed;
-    };
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let ui_exe = resolve_ui_exe_path(&exe, std::env::var_os("CLIPVAZ_UI_EXE").as_deref());
-    let mut cmd = std::process::Command::new(&ui_exe);
-    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
-        cmd.arg("--instance").arg(instance_key);
-    }
-    cmd.arg("--tray-menu").arg(x.to_string()).arg(y.to_string());
-    if cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
-    {
+    let xs = x.to_string();
+    let ys = y.to_string();
+    if spawn_ui_command(instance_key, &["--tray-menu", &xs, &ys]).is_ok() {
         TrayMenuLaunch::ColdSpawned
     } else {
         TrayMenuLaunch::Failed
@@ -1424,6 +1632,15 @@ fn resolve_owner_exe_and_title() -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_owned_plain_paste_skips_false_conflict_for_ctrl_shift_v() {
+        assert!(is_self_owned_plain_paste(0, 1, false));
+        assert!(is_self_owned_plain_paste(0, 2, false));
+        assert!(!is_self_owned_plain_paste(0, 1, true));
+        assert!(!is_self_owned_plain_paste(0, 0, false));
+        assert!(!is_self_owned_plain_paste(2, 1, false));
+    }
     use std::time::Instant;
 
     #[test]
@@ -1487,18 +1704,28 @@ mod tests {
 
     #[test]
     fn default_hotkey_plan_avoids_plain_paste_collision_and_flags_explicit_conflict() {
-        assert_eq!(hotkey_preset_to_code("alt_v"), 1);
-        assert_eq!(hotkey_preset_to_code("unknown_value"), 1);
-        let default_plan = resolve_hotkey_plan(hotkey_preset_to_code("alt_v"));
-        assert_eq!(default_plan.popup_label, "Alt+V");
+        // Default preset is Win+V (`code = 4`) — no self-collision with Ctrl+Shift+V plain paste.
+        assert_eq!(hotkey_preset_to_code("win_v"), 4);
+        assert_eq!(hotkey_preset_to_code("unknown_value"), 4);
+        let default_plan = resolve_hotkey_plan(hotkey_preset_to_code("win_v"));
+        assert_eq!(default_plan.popup_label, "Win+V");
         assert!(default_plan.register_plain_paste);
         assert!(!default_plan.plain_paste_collides_with_popup);
 
+        // Alt+V preset (`code = 1`) also keeps Ctrl+Shift+V plain paste distinct.
+        assert_eq!(hotkey_preset_to_code("alt_v"), 1);
+        let alt_plan = resolve_hotkey_plan(hotkey_preset_to_code("alt_v"));
+        assert_eq!(alt_plan.popup_label, "Alt+V");
+        assert!(alt_plan.register_plain_paste);
+        assert!(!alt_plan.plain_paste_collides_with_popup);
+
+        // Explicit Ctrl+Shift+V skips duplicate plain-paste registration and flags collision.
         let conflict_plan = resolve_hotkey_plan(hotkey_preset_to_code("ctrl_shift_v"));
         assert_eq!(conflict_plan.popup_label, "Ctrl+Shift+V");
         assert!(!conflict_plan.register_plain_paste);
         assert!(conflict_plan.plain_paste_collides_with_popup);
 
+        // Window class isolation per instance key.
         assert_eq!(
             clipvaz_protocol::ui_window_class_for_instance("v1"),
             "ClipvazPopupV1"
@@ -1507,5 +1734,82 @@ mod tests {
             clipvaz_protocol::ui_window_class_for_instance("e2e_42"),
             "ClipvazPopupV1_e2e_42"
         );
+    }
+
+    #[test]
+    fn should_intercept_win_v_only_matches_real_bare_win_v_keydown() {
+        assert!(should_intercept_win_v(
+            WM_KEYDOWN,
+            b'V' as u32,
+            0,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(should_intercept_win_v(
+            WM_SYSKEYDOWN,
+            b'V' as u32,
+            0,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Ignore injected events, key-up, other keys, and extra modifiers (Win+Shift+V, etc.).
+        assert!(!should_intercept_win_v(
+            WM_KEYDOWN,
+            b'V' as u32,
+            LLKHF_INJECTED,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_intercept_win_v(
+            WM_KEYUP,
+            b'V' as u32,
+            0,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_intercept_win_v(
+            WM_KEYDOWN,
+            b'C' as u32,
+            0,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_intercept_win_v(
+            WM_KEYDOWN,
+            b'V' as u32,
+            0,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_intercept_win_v(
+            WM_KEYDOWN,
+            b'V' as u32,
+            0,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_intercept_win_v(
+            WM_KEYDOWN,
+            b'V' as u32,
+            0,
+            false,
+            false,
+            false,
+            false
+        ));
     }
 }

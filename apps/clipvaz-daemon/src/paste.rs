@@ -909,9 +909,16 @@ fn target_uses_shift_insert(target_pid: u32) -> bool {
 }
 
 /// Builds `KEYEVENTF_KEYUP` events for any conflicting modifier keys currently held by the user
-/// (e.g. `Alt`, `Shift`, or `Win` lingering from a global hotkey or `Shift+Enter` plain-text paste).
+/// (e.g. `Alt`, `Shift`, or `Win` lingering from a global hotkey or `Shift+Enter` plain-text paste),
+/// followed by a sentinel `VK 0xFF` key-up so Windows never fires Start Menu / menu-bar focus.
 fn build_modifier_release_inputs(held_vks: &[u16]) -> Vec<INPUT> {
-    held_vks
+    if held_vks.is_empty() {
+        return Vec::new();
+    }
+    let needs_sentinel = held_vks
+        .iter()
+        .any(|&vk| matches!(vk, VK_MENU | VK_LWIN | VK_RWIN));
+    let mut out: Vec<INPUT> = held_vks
         .iter()
         .map(|&vk| {
             let ext = if matches!(vk, VK_LWIN | VK_RWIN) {
@@ -932,7 +939,22 @@ fn build_modifier_release_inputs(held_vks: &[u16]) -> Vec<INPUT> {
                 },
             }
         })
-        .collect()
+        .collect();
+    if needs_sentinel {
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xFF,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    out
 }
 
 /// Releases lingering modifier keys (`espanso` / `Ditto` pattern) right before dispatching Ctrl+V
@@ -1053,7 +1075,7 @@ mod tests {
     fn modifier_release_inputs_emit_keyup_only_for_held_keys() {
         assert!(build_modifier_release_inputs(&[]).is_empty());
         let rel = build_modifier_release_inputs(&[VK_MENU, VK_SHIFT, VK_LWIN]);
-        assert_eq!(rel.len(), 3);
+        assert_eq!(rel.len(), 4);
         unsafe {
             assert_eq!(rel[0].Anonymous.ki.wVk, VK_MENU);
             assert_ne!(rel[0].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
@@ -1062,7 +1084,13 @@ mod tests {
                 rel[2].Anonymous.ki.dwFlags & (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
                 0
             );
+            // Sentinel VK 0xFF prevents Start Menu / menu-bar activation after Alt/Win release.
+            assert_eq!(rel[3].Anonymous.ki.wVk, 0xFF);
+            assert_ne!(rel[3].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
         }
+        // Shift-only release does not need the sentinel key-up.
+        let shift_only = build_modifier_release_inputs(&[VK_SHIFT]);
+        assert_eq!(shift_only.len(), 1);
     }
 
     #[test]

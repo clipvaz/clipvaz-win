@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::LocalCipher;
 
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 const MAX_SESSIONS_STORED: i64 = 32;
 const MAX_CLIPS_PER_SESSION: usize = 50;
 const MAX_SESSION_NAME_LEN: usize = 64;
@@ -318,7 +318,8 @@ const CLIP_SUMMARY_SELECT_COLS: &str =
       LIMIT 1),
      NULLIF(c.note, ''),
      c.workspace_id,
-     c.is_global";
+     c.is_global,
+     c.semantic_hint";
 
 fn map_clip_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipSummary> {
     let kind_raw: String = r.get(1)?;
@@ -338,6 +339,7 @@ fn map_clip_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipSummary> 
             .get::<_, String>(11)
             .unwrap_or_else(|_| clipvaz_core::workspace::DEFAULT_WORKSPACE_ID.to_owned()),
         is_global: r.get::<_, i64>(12).unwrap_or(0) != 0,
+        semantic_hint: r.get::<_, Option<String>>(13).unwrap_or(None),
     })
 }
 
@@ -357,6 +359,7 @@ pub struct ClipSummary {
     pub note: Option<String>,
     pub workspace_id: String,
     pub is_global: bool,
+    pub semantic_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,7 +602,9 @@ impl Store {
                 }
             }
             tx.execute(
-                "UPDATE clips SET use_count = ?1, latest_ms = ?2, last_counted_ms = ?3, is_sensitive = ?4 WHERE id = ?5",
+                "UPDATE clips SET use_count = ?1, latest_ms = ?2, last_counted_ms = ?3, is_sensitive = ?4,
+                    semantic_hint = CASE WHEN ?4 != 0 THEN NULL ELSE semantic_hint END
+                 WHERE id = ?5",
                 params![next_count, next_latest, next_counted, i64::from(next_sensitive), id],
             )?;
             insert_and_prune_occurrence(&tx, id, input.source_app, input.captured_ms)?;
@@ -641,9 +646,14 @@ impl Store {
                 ),
                 _ => None,
             };
+            let semantic_hint = clipvaz_core::type_registry::encode_semantic_hint(
+                input.body,
+                input.kind,
+                input.is_sensitive,
+            );
             tx.execute(
-                "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive, workspace_id, is_global)
-                 VALUES(?1, ?2, ?3, 0, 1, ?4, ?4, ?4, ?5, ?6, 0)",
+                "INSERT INTO clips(kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive, workspace_id, is_global, semantic_hint)
+                 VALUES(?1, ?2, ?3, 0, 1, ?4, ?4, ?4, ?5, ?6, 0, ?7)",
                 params![
                     input.kind.as_str(),
                     hash.as_slice(),
@@ -651,6 +661,7 @@ impl Store {
                     input.captured_ms,
                     i64::from(input.is_sensitive),
                     active_ws,
+                    semantic_hint,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1066,17 +1077,17 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<(String, i64, String)> = tx
             .query_row(
-                "SELECT cb.body, c.is_sensitive
+                "SELECT cb.body, c.is_sensitive, c.kind
                  FROM clips c
                  JOIN clip_bodies cb ON cb.clip_id = c.id
                  WHERE c.id = ?1",
                 params![id.0 as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((old_body, is_sensitive)) = existing else {
+        let Some((old_body, is_sensitive, kind_raw)) = existing else {
             return Ok(false);
         };
         if is_sensitive == 0 && !old_body.is_empty() {
@@ -1090,9 +1101,15 @@ impl Store {
         } else {
             new_body.chars().take(MAX_PREVIEW_CHARS).collect()
         };
+        let clip_kind = ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text);
+        let new_hint = clipvaz_core::type_registry::encode_semantic_hint(
+            new_body,
+            clip_kind,
+            is_sensitive != 0,
+        );
         tx.execute(
-            "UPDATE clips SET preview = ?1 WHERE id = ?2",
-            params![new_preview, id.0 as i64],
+            "UPDATE clips SET preview = ?1, semantic_hint = ?2 WHERE id = ?3",
+            params![new_preview, new_hint, id.0 as i64],
         )?;
         tx.execute(
             "UPDATE clip_bodies SET body = ?1 WHERE clip_id = ?2",
@@ -1747,7 +1764,30 @@ impl Store {
         Ok(())
     }
 
-    /// Reads persisted global hotkey preset (`FR-08`, defaults to `"alt_v"` to avoid colliding with `Ctrl+Shift+V` plain paste).
+    /// Returns true once the one-time autostart default-on initialization has run.
+    pub fn get_autostart_initialized(&self) -> Result<bool, StorageError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'autostart_initialized'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref() == Some("1"))
+    }
+
+    /// Marks one-time autostart initialization complete so user opt-outs persist forever.
+    pub fn set_autostart_initialized(&mut self) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO app_state(key, value) VALUES('autostart_initialized', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Reads persisted global hotkey preset (`FR-08`, defaults to `HotkeyPreset::WinV`).
     pub fn get_hotkey_preset(&self) -> Result<String, StorageError> {
         let val: Option<String> = self
             .conn
@@ -1757,30 +1797,21 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(match val.as_deref() {
-            Some("ctrl_shift_v") => "ctrl_shift_v",
-            Some("ctrl_alt_v") => "ctrl_alt_v",
-            Some("win_shift_v") => "win_shift_v",
-            Some("win_v") => "win_v",
-            _ => "alt_v",
-        }
-        .to_owned())
+        Ok(val
+            .as_deref()
+            .map(clipvaz_protocol::HotkeyPreset::from_slug_or_default)
+            .unwrap_or_default()
+            .as_slug()
+            .to_owned())
     }
 
     /// Persists a validated global hotkey preset (`P2-01`).
     pub fn set_hotkey_preset(&mut self, preset: &str) -> Result<String, StorageError> {
-        let norm = match preset.trim() {
-            "ctrl_shift_v" => "ctrl_shift_v",
-            "alt_v" => "alt_v",
-            "ctrl_alt_v" => "ctrl_alt_v",
-            "win_shift_v" => "win_shift_v",
-            "win_v" => "win_v",
-            _ => {
-                return Err(StorageError::InvariantViolation(
-                    "unsupported hotkey preset",
-                ));
-            }
-        };
+        let norm = clipvaz_protocol::HotkeyPreset::from_slug(preset)
+            .ok_or(StorageError::InvariantViolation(
+                "unsupported hotkey preset",
+            ))?
+            .as_slug();
         self.conn.execute(
             "INSERT INTO app_state(key, value) VALUES('hotkey_preset', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2216,6 +2247,49 @@ impl Store {
         Ok((eng, auto_fallback))
     }
 
+    /// Reads persisted software-update preferences (`auto_update_enabled`, `last_update_check_ms`).
+    /// Defaults to opt-in (`false`, `0`) to match Clipvaz's local-first privacy policy.
+    pub fn get_update_settings(&self) -> Result<(bool, i64), StorageError> {
+        let read_key = |k: &str| -> Result<Option<String>, StorageError> {
+            self.conn
+                .query_row(
+                    "SELECT value FROM app_state WHERE key = ?1",
+                    params![k],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(StorageError::from)
+        };
+        let enabled = read_key("auto_update_enabled")?
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let last_ms = read_key("last_update_check_ms")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        Ok((enabled, last_ms))
+    }
+
+    pub fn set_auto_update_enabled(&mut self, enabled: bool) -> Result<bool, StorageError> {
+        let val = if enabled { "1" } else { "0" };
+        self.conn.execute(
+            "INSERT INTO app_state(key, value) VALUES('auto_update_enabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        Ok(enabled)
+    }
+
+    pub fn set_last_update_check_ms(&mut self, now_ms: i64) -> Result<(), StorageError> {
+        let val = now_ms.max(0).to_string();
+        self.conn.execute(
+            "INSERT INTO app_state(key, value) VALUES('last_update_check_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        Ok(())
+    }
+
     pub fn set_media_tools_settings(
         &mut self,
         max_dim: u32,
@@ -2599,7 +2673,7 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE clips SET is_sensitive = 1, preview = ?1 WHERE id = ?2",
+                "UPDATE clips SET is_sensitive = 1, preview = ?1, semantic_hint = NULL WHERE id = ?2",
                 params![masked_preview, *id],
             )?;
             tx.execute("DELETE FROM session_clips WHERE clip_id = ?1", params![*id])?;
@@ -2991,7 +3065,8 @@ impl Store {
                      LIMIT 1),
                     NULLIF(c.note, ''),
                     c.workspace_id,
-                    c.is_global
+                    c.is_global,
+                    c.semantic_hint
              FROM session_clips sc
              JOIN clips c ON c.id = sc.clip_id
              WHERE sc.session_id = ?1
@@ -5105,6 +5180,123 @@ mod tests {
     }
 
     #[test]
+    fn v12_to_v13_migration_adds_nullable_semantic_hint_and_preserves_rows() {
+        let tmp = TempDb::new("migrate_v12_v13");
+        {
+            let conn = Connection::open(&tmp.0).expect("open v12");
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
+                 INSERT INTO schema_meta(id, version) VALUES(1, 12);
+                 CREATE TABLE clips (
+                     id INTEGER PRIMARY KEY,
+                     kind TEXT NOT NULL,
+                     content_hash BLOB NOT NULL UNIQUE,
+                     preview TEXT NOT NULL,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     pin_expires_ms INTEGER,
+                     use_count INTEGER NOT NULL DEFAULT 1,
+                     latest_ms INTEGER NOT NULL,
+                     last_counted_ms INTEGER NOT NULL,
+                     created_ms INTEGER NOT NULL,
+                     is_sensitive INTEGER NOT NULL DEFAULT 0,
+                     note TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE clip_bodies (clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, body TEXT NOT NULL, html_body TEXT);
+                 CREATE TABLE clip_formats (clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE, format_tag TEXT NOT NULL, byte_len INTEGER NOT NULL, PRIMARY KEY (clip_id, format_tag));
+                 CREATE TABLE clip_occurrences (id INTEGER PRIMARY KEY, clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE, source_app TEXT, captured_ms INTEGER NOT NULL, source_ref TEXT, source_title TEXT);
+                 CREATE TABLE media_blobs (hash BLOB PRIMARY KEY, rel_path TEXT NOT NULL, byte_len INTEGER NOT NULL, mime TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 CREATE TABLE clip_media (clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE, media_hash BLOB NOT NULL REFERENCES media_blobs(hash), PRIMARY KEY (clip_id, media_hash));
+                 CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, last_viewed_clip_id INTEGER);
+                 CREATE TABLE session_clips (session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, PRIMARY KEY (session_id, clip_id));
+                 CREATE TABLE clip_format_blobs (clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE, format_tag TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (clip_id, format_tag));
+                 CREATE TABLE templates (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, shortcut TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0), category TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, updated_ms INTEGER NOT NULL, target_apps TEXT NOT NULL DEFAULT '');
+                 CREATE VIRTUAL TABLE clips_fts USING fts5(body, content='clip_bodies', content_rowid='clip_id', tokenize='trigram');
+                 INSERT INTO clips(id, kind, content_hash, preview, pinned, use_count, latest_ms, last_counted_ms, created_ms, is_sensitive, note)
+                 VALUES(1, 'text', X'AA01', 'legacy plain', 0, 1, 1000, 1000, 1000, 0, '');
+                 INSERT INTO clip_bodies(clip_id, body, html_body) VALUES(1, 'legacy plain', NULL);"
+            ).expect("seed v12");
+        }
+
+        let mut store = Store::open(&tmp.0).expect("open upgraded v13");
+        let rows = store.list_recent_cursor(10, None).expect("list legacy").0;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].semantic_hint, None);
+
+        let items = vec!["\"abcdefghij\""; 20].join(",");
+        let long_json = format!("{{\"items\":[{items}],\"ok\":true}}");
+        let json_out = capture_text(&mut store, &long_json, Some("code.exe"), 2000).expect("json");
+        let rows = store.list_recent_cursor(10, None).expect("list json").0;
+        let json_row = rows
+            .iter()
+            .find(|r| r.id == json_out.clip_id)
+            .expect("json row");
+        assert!(json_row.preview.chars().count() <= MAX_PREVIEW_CHARS);
+        assert_eq!(json_row.semantic_hint.as_deref(), Some("|JSON"));
+
+        let oversized =
+            "z".repeat((clipvaz_core::type_registry::MAX_AUTO_SNIFF_BYTES as usize) + 8);
+        let big_out = capture_text(&mut store, &oversized, Some("notepad.exe"), 3000).expect("big");
+        let rows = store.list_recent_cursor(10, None).expect("list big").0;
+        let big_row = rows
+            .iter()
+            .find(|r| r.id == big_out.clip_id)
+            .expect("big row");
+        assert_eq!(big_row.semantic_hint.as_deref(), Some("o|Oversized"));
+
+        assert!(
+            store
+                .update_clip_body(
+                    json_out.clip_id,
+                    "pub fn add(a: i32, b: i32) -> i32 { a + b }"
+                )
+                .expect("update body")
+        );
+        let rows = store.list_recent_cursor(10, None).expect("list updated").0;
+        let upd_row = rows
+            .iter()
+            .find(|r| r.id == json_out.clip_id)
+            .expect("upd row");
+        assert_eq!(upd_row.semantic_hint.as_deref(), Some("c|Rust"));
+
+        // Sensitive dedup escalation clears semantic_hint to None.
+        let esc_body = "export function token() { return 1; }";
+        let esc_out = capture_text(&mut store, esc_body, Some("code.exe"), 3500).expect("esc");
+        let rows = store.list_recent_cursor(10, None).expect("list esc").0;
+        let esc_row = rows
+            .iter()
+            .find(|r| r.id == esc_out.clip_id)
+            .expect("esc row");
+        assert!(esc_row.semantic_hint.is_some());
+        let formats = [FormatPart {
+            tag: "CF_UNICODETEXT",
+            bytes: esc_body.as_bytes(),
+        }];
+        let dedup = store
+            .capture(CaptureInput {
+                kind: ClipKind::Text,
+                complete: true,
+                body: esc_body,
+                formats: &formats,
+                source_app: Some("keepass.exe"),
+                captured_ms: 4000,
+                is_sensitive: true,
+            })
+            .expect("sensitive dedup");
+        assert!(dedup.deduplicated);
+        assert_eq!(dedup.clip_id, esc_out.clip_id);
+        let rows = store.list_recent_cursor(10, None).expect("list sens").0;
+        let sens_row = rows
+            .iter()
+            .find(|r| r.id == esc_out.clip_id)
+            .expect("sens row");
+        assert!(sens_row.is_sensitive);
+        assert_eq!(sens_row.semantic_hint, None);
+
+        let _ = fs::remove_file(tmp.0.with_extension("v12.bak"));
+    }
+
+    #[test]
     fn ocr_search_indexes_image_rejects_sensitive_and_deleted_clip_neg37() {
         let tmp = TempDb::new("ocr-fts-neg37");
         let mut store = Store::open(&tmp.0).expect("open");
@@ -5446,5 +5638,36 @@ mod tests {
             )
             .expect("idx check");
         assert_eq!(has_latest_idx, 1);
+    }
+
+    #[test]
+    fn defaults_and_unlimited_retention_never_prune_text() {
+        let tmp = TempDb::new("defaults_unlimited");
+        let mut store = Store::open(&tmp.0).expect("open store");
+        assert_eq!(store.get_hotkey_preset().expect("default preset"), "win_v");
+        assert!(!store.get_autostart_initialized().expect("init false"));
+        store.set_autostart_initialized().expect("set init");
+        assert!(store.get_autostart_initialized().expect("init true"));
+
+        let now_ms = 1_800_000_000_000i64;
+        let very_old_ms = now_ms - 4000i64 * 86_400_000;
+        let _ = store
+            .capture(CaptureInput {
+                kind: ClipKind::Text,
+                complete: true,
+                body: "ancient text kept forever",
+                formats: &[FormatPart {
+                    tag: "CF_UNICODETEXT",
+                    bytes: b"ancient text kept forever",
+                }],
+                source_app: Some("notepad.exe"),
+                captured_ms: very_old_ms,
+                is_sensitive: false,
+            })
+            .expect("capture ancient clip");
+        let (td, md, mi) = store.set_retention_policy(0, 30, 0).expect("set unlimited");
+        assert_eq!((td, md, mi), (0, 30, 0));
+        let report = store.prune_for_retention(now_ms).expect("prune");
+        assert_eq!(report.removed_clips, 0);
     }
 }

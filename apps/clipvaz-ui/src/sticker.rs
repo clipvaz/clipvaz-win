@@ -210,6 +210,519 @@ pub fn spawn_floating_note_process(seed: &str) -> Result<(), String> {
     spawn_detached_payload("--note", "clipvaz_note", "Floating Note", seed)
 }
 
+fn create_sticker_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -((size_dip * dpi as i32 + 48) / 96),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            to_wide("Segoe UI Variable Text").as_ptr(),
+        )
+    }
+}
+
+fn hit_test_resize_edge(wr: RECT, sx: i32, sy: i32, border: i32) -> Option<LRESULT> {
+    let left = sx - wr.left < border;
+    let right = wr.right - sx < border;
+    let top = sy - wr.top < border;
+    let bottom = wr.bottom - sy < border;
+    if top && left {
+        Some(HTTOPLEFT as LRESULT)
+    } else if top && right {
+        Some(HTTOPRIGHT as LRESULT)
+    } else if bottom && left {
+        Some(HTBOTTOMLEFT as LRESULT)
+    } else if bottom && right {
+        Some(HTBOTTOMRIGHT as LRESULT)
+    } else if left {
+        Some(HTLEFT as LRESULT)
+    } else if right {
+        Some(HTRIGHT as LRESULT)
+    } else if top {
+        Some(HTTOP as LRESULT)
+    } else if bottom {
+        Some(HTBOTTOM as LRESULT)
+    } else {
+        None
+    }
+}
+
+/// Computes the DWM `rcSource` rect relative to `GetWindowRect` (matching DWM's coordinate origin)
+/// and clamps the sticker's top edge into `work_top` so the titlebar stays reachable.
+fn compute_live_crop_placement(
+    win_rect: RECT,
+    screen_crop: RECT,
+    header_px: i32,
+    work_top: i32,
+) -> Option<(RECT, i32, i32)> {
+    let win_w = win_rect.right.saturating_sub(win_rect.left);
+    let win_h = win_rect.bottom.saturating_sub(win_rect.top);
+    let src_crop = RECT {
+        left: (screen_crop.left - win_rect.left).clamp(0, win_w),
+        top: (screen_crop.top - win_rect.top).clamp(0, win_h),
+        right: (screen_crop.right - win_rect.left).clamp(0, win_w),
+        bottom: (screen_crop.bottom - win_rect.top).clamp(0, win_h),
+    };
+    if !is_valid_live_crop_rect(src_crop) {
+        return None;
+    }
+    let pos_y = (screen_crop.top - header_px).max(work_top);
+    Some((src_crop, screen_crop.left, pos_y))
+}
+
+/// Validates a live crop rectangle before spawning or registering a DWM thumbnail.
+pub(crate) const fn is_valid_live_crop_rect(crop: RECT) -> bool {
+    let w = crop.right.saturating_sub(crop.left);
+    let h = crop.bottom.saturating_sub(crop.top);
+    w >= 16 && h >= 16 && w <= 7_680 && h <= 4_320
+}
+
+/// Spawns a detached zero-copy live DWM thumbnail sticker (`clipvaz-ui --live-crop ...`).
+pub fn spawn_live_crop_sticker(target_hwnd: usize, crop: RECT) -> Result<(), String> {
+    if target_hwnd == 0 || !is_valid_live_crop_rect(crop) {
+        return Err("Invalid live crop target or rectangle".to_owned());
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg("--live-crop")
+        .arg(target_hwnd.to_string())
+        .arg(crop.left.to_string())
+        .arg(crop.top.to_string())
+        .arg(crop.right.to_string())
+        .arg(crop.bottom.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+struct LiveThumbGuard(isize);
+impl Drop for LiveThumbGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows_sys::Win32::Graphics::Dwm::DwmUnregisterThumbnail(self.0);
+            }
+        }
+    }
+}
+
+struct LiveCropState {
+    target_hwnd: HWND,
+    src_crop: RECT,
+    thumb: LiveThumbGuard,
+    closed: bool,
+    dark: bool,
+    dpi: u32,
+    font_title: HFONT,
+    close_rect: RECT,
+    hover_close: bool,
+}
+
+impl LiveCropState {
+    fn dip(&self, v: i32) -> i32 {
+        (v * self.dpi as i32 + 48) / 96
+    }
+
+    fn update_thumb(&self, hwnd: HWND) {
+        if self.thumb.0 == 0 || self.closed {
+            return;
+        }
+        let mut crc = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut crc) };
+        let hdr = self.dip(HEADER_H_DIP);
+        let avail = RECT {
+            left: 0,
+            top: hdr,
+            right: crc.right.max(1),
+            bottom: crc.bottom.max(hdr + 1),
+        };
+        let src_w = (self.src_crop.right - self.src_crop.left).max(1) as u32;
+        let src_h = (self.src_crop.bottom - self.src_crop.top).max(1) as u32;
+        let dst = crate::render::fit_rect_contain(avail, src_w, src_h);
+        let props = windows_sys::Win32::Graphics::Dwm::DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: windows_sys::Win32::Graphics::Dwm::DWM_TNP_RECTSOURCE
+                | windows_sys::Win32::Graphics::Dwm::DWM_TNP_RECTDESTINATION
+                | windows_sys::Win32::Graphics::Dwm::DWM_TNP_VISIBLE
+                | windows_sys::Win32::Graphics::Dwm::DWM_TNP_OPACITY,
+            rcDestination: dst,
+            rcSource: self.src_crop,
+            opacity: 255,
+            fVisible: 1,
+            fSourceClientAreaOnly: 0,
+        };
+        unsafe {
+            let _ = windows_sys::Win32::Graphics::Dwm::DwmUpdateThumbnailProperties(
+                self.thumb.0,
+                &props,
+            );
+        }
+    }
+}
+
+/// Entrypoint for `clipvaz-ui --live-crop <hwnd> <left> <top> <right> <bottom>`.
+pub fn run_live_crop_sticker(
+    target_raw: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Result<(), String> {
+    let screen_crop = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    if target_raw == 0 || !is_valid_live_crop_rect(screen_crop) {
+        return Err("Invalid live crop arguments".to_owned());
+    }
+    let target_hwnd = target_raw as HWND;
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(target_hwnd) } == 0 {
+        return Err("Target window is no longer valid".to_owned());
+    }
+    // DwmUpdateThumbnailProperties(fSourceClientAreaOnly = 0) measures rcSource from GetWindowRect
+    // (including invisible Windows 11 drop-shadow borders), so match that exact origin.
+    let mut win_rc = RECT::default();
+    if unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(target_hwnd, &mut win_rc)
+    } == 0
+    {
+        return Err("Unable to read target window bounds".to_owned());
+    }
+    let dpi_init = unsafe { GetDpiForWindow(target_hwnd) }.max(96);
+    let hdr_px_init = (HEADER_H_DIP * dpi_init as i32 + 48) / 96;
+    let work_top = unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        };
+        let mon = MonitorFromPoint(
+            POINT {
+                x: screen_crop.left,
+                y: screen_crop.top,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            mi.rcWork.top
+        } else {
+            0
+        }
+    };
+    let (src_crop, pos_x, pos_y) =
+        compute_live_crop_placement(win_rc, screen_crop, hdr_px_init, work_top)
+            .ok_or_else(|| "Crop lies outside target window".to_owned())?;
+
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+    let class_name = to_wide("ClipvazLiveCropStickerWnd");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(live_crop_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: null_mut(),
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: null_mut(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+
+    let dark = is_dark_theme();
+    let crop_w = src_crop.right - src_crop.left;
+    let crop_h = src_crop.bottom - src_crop.top;
+    let init_h = crop_h + hdr_px_init;
+    let title = to_wide("Clipvaz Live Pin");
+    // Create hidden first (no WS_VISIBLE) to avoid an uninitialized flash before DwmRegisterThumbnail.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            pos_x,
+            pos_y,
+            crop_w.max(120),
+            init_h.max(80),
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err("CreateWindowExW failed for live crop sticker".to_owned());
+    }
+    if target_hwnd == hwnd {
+        unsafe { DestroyWindow(hwnd) };
+        return Err("Cannot mirror sticker window into itself".to_owned());
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let corner_pref: u32 = 2; // DWMWCP_ROUND
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner_pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    }
+
+    let mut thumb_id: isize = 0;
+    let hr = unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmRegisterThumbnail(hwnd, target_hwnd, &mut thumb_id)
+    };
+    if hr < 0 || thumb_id == 0 {
+        unsafe { DestroyWindow(hwnd) };
+        return Err("DwmRegisterThumbnail failed".to_owned());
+    }
+    let font_title = create_sticker_font(dpi, 12, 600);
+    let mut state = Box::new(LiveCropState {
+        target_hwnd,
+        src_crop,
+        thumb: LiveThumbGuard(thumb_id),
+        closed: false,
+        dark,
+        dpi,
+        font_title,
+        close_rect: RECT::default(),
+        hover_close: false,
+    });
+    state.update_thumb(hwnd);
+    unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            (&mut *state as *mut LiveCropState) as isize,
+        );
+        SetTimer(hwnd, 2, 500, None);
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    let mut msg = unsafe { std::mem::zeroed::<MSG>() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    unsafe {
+        if !state.font_title.is_null() {
+            DeleteObject(state.font_title.cast());
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn live_crop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LiveCropState;
+    match msg {
+        WM_NCCALCSIZE => 0,
+        WM_NCHITTEST => {
+            if ptr.is_null() {
+                return HTCLIENT as LRESULT;
+            }
+            let st = unsafe { &*ptr };
+            let sx = (lparam as u32 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wrc = RECT::default();
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wrc);
+            }
+            if let Some(edge) = hit_test_resize_edge(wrc, sx, sy, st.dip(6)) {
+                return edge;
+            }
+            let lx = sx - wrc.left;
+            let ly = sy - wrc.top;
+            if ly < st.dip(HEADER_H_DIP) && !pt_in_rect(st.close_rect, lx, ly) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
+        WM_SIZE => {
+            if !ptr.is_null() {
+                let st = unsafe { &mut *ptr };
+                let mut rc = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                let hdr = st.dip(HEADER_H_DIP);
+                let btn = st.dip(22);
+                let pad = st.dip(8);
+                st.close_rect = RECT {
+                    left: rc.right - pad - btn,
+                    top: (hdr - btn) / 2,
+                    right: rc.right - pad,
+                    bottom: (hdr - btn) / 2 + btn,
+                };
+                st.update_thumb(hwnd);
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = unsafe { &mut *ptr };
+                let x = (lparam as u32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                let hov = pt_in_rect(st.close_rect, x, y);
+                if hov != st.hover_close {
+                    st.hover_close = hov;
+                    unsafe { InvalidateRect(hwnd, null(), 0) };
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                let x = (lparam as u32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                if pt_in_rect(st.close_rect, x, y) {
+                    unsafe { DestroyWindow(hwnd) };
+                    return 0;
+                }
+            }
+            0
+        }
+        WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_TIMER if wparam == 2 => {
+            if !ptr.is_null() {
+                let st = unsafe { &mut *ptr };
+                if !st.closed
+                    && unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(st.target_hwnd)
+                    } == 0
+                {
+                    st.closed = true;
+                    st.thumb = LiveThumbGuard(0);
+                    unsafe {
+                        KillTimer(hwnd, 2);
+                        InvalidateRect(hwnd, null(), 1);
+                    }
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                let mut rc = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                let bg = if st.dark {
+                    rgb(20, 22, 27)
+                } else {
+                    rgb(245, 246, 250)
+                };
+                let fg = if st.dark {
+                    rgb(240, 243, 248)
+                } else {
+                    rgb(22, 25, 32)
+                };
+                unsafe {
+                    let br = CreateSolidBrush(bg);
+                    FillRect(hdc, &rc, br);
+                    DeleteObject(br.cast());
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, fg);
+                    if !st.font_title.is_null() {
+                        SelectObject(hdc, st.font_title.cast());
+                    }
+                    let mut trc = RECT {
+                        left: st.dip(10),
+                        top: 0,
+                        right: st.close_rect.left - st.dip(6),
+                        bottom: st.dip(HEADER_H_DIP),
+                    };
+                    let mut wt = to_wide("Live Pin");
+                    DrawTextW(
+                        hdc,
+                        wt.as_mut_ptr(),
+                        -1,
+                        &mut trc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let mut xrc = st.close_rect;
+                    let mut wx = to_wide("\u{00D7}");
+                    SetTextColor(
+                        hdc,
+                        if st.hover_close {
+                            rgb(248, 113, 113)
+                        } else {
+                            fg
+                        },
+                    );
+                    DrawTextW(
+                        hdc,
+                        wx.as_mut_ptr(),
+                        1,
+                        &mut xrc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if st.closed {
+                        let mut mrc = RECT {
+                            left: st.dip(10),
+                            top: st.dip(HEADER_H_DIP),
+                            right: rc.right - st.dip(10),
+                            bottom: rc.bottom - st.dip(10),
+                        };
+                        SetTextColor(hdc, fg);
+                        let mut wm = to_wide("Source window closed");
+                        DrawTextW(
+                            hdc,
+                            wm.as_mut_ptr(),
+                            -1,
+                            &mut mrc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
+            }
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 /// Entrypoint for `clipvaz-ui --sticker <payload_file>` or `--note <payload_file>`.
 pub fn run_sticker_from_file(path: &Path, editable: bool) -> Result<(), String> {
     if !is_valid_sticker_payload_path(path) {
@@ -293,43 +806,8 @@ fn run_sticker_window(title: String, body: String, editable: bool) -> Result<(),
     };
     let bg_brush = unsafe { CreateSolidBrush(bg_color) };
 
-    let font_name = to_wide("Segoe UI Variable Text");
-    let font_title = unsafe {
-        CreateFontW(
-            -((12 * dpi as i32 + 48) / 96),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            font_name.as_ptr(),
-        )
-    };
-    let font_body = unsafe {
-        CreateFontW(
-            -((13 * dpi as i32 + 48) / 96),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            font_name.as_ptr(),
-        )
-    };
+    let font_title = create_sticker_font(dpi, 12, 600);
+    let font_body = create_sticker_font(dpi, 13, 400);
 
     let crlf_body = body.replace("\r\n", "\n").replace('\n', "\r\n");
     let wbody = to_wide(&crlf_body);
@@ -480,34 +958,8 @@ unsafe extern "system" fn sticker_wnd_proc(
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
             }
-            let border = 6;
-            let left = pt.x - wr.left < border;
-            let right = wr.right - pt.x < border;
-            let top = pt.y - wr.top < border;
-            let bottom = wr.bottom - pt.y < border;
-            if top && left {
-                return HTTOPLEFT as LRESULT;
-            }
-            if top && right {
-                return HTTOPRIGHT as LRESULT;
-            }
-            if bottom && left {
-                return HTBOTTOMLEFT as LRESULT;
-            }
-            if bottom && right {
-                return HTBOTTOMRIGHT as LRESULT;
-            }
-            if left {
-                return HTLEFT as LRESULT;
-            }
-            if right {
-                return HTRIGHT as LRESULT;
-            }
-            if top {
-                return HTTOP as LRESULT;
-            }
-            if bottom {
-                return HTBOTTOM as LRESULT;
+            if let Some(edge) = hit_test_resize_edge(wr, pt.x, pt.y, 6) {
+                return edge;
             }
             pt.x -= wr.left;
             pt.y -= wr.top;
@@ -798,5 +1250,57 @@ mod tests {
         std::fs::write(&nested, "x").unwrap();
         assert!(!is_valid_sticker_payload_path(&nested));
         let _ = std::fs::remove_dir_all(&sub_dir);
+    }
+
+    #[test]
+    fn live_crop_rect_validation_rejects_degenerate_and_oversized_rects() {
+        assert!(is_valid_live_crop_rect(RECT {
+            left: 10,
+            top: 20,
+            right: 210,
+            bottom: 140
+        }));
+        assert!(!is_valid_live_crop_rect(RECT {
+            left: 10,
+            top: 10,
+            right: 15,
+            bottom: 15
+        }));
+        assert!(!is_valid_live_crop_rect(RECT {
+            left: 100,
+            top: 100,
+            right: 50,
+            bottom: 50
+        }));
+        assert!(!is_valid_live_crop_rect(RECT {
+            left: 0,
+            top: 0,
+            right: 20_000,
+            bottom: 200
+        }));
+    }
+
+    #[test]
+    fn live_crop_placement_clamps_titlebar_and_offsets_from_win_rect() {
+        let win = RECT {
+            left: 100,
+            top: 50,
+            right: 900,
+            bottom: 650,
+        };
+        let crop = RECT {
+            left: 120,
+            top: 60,
+            right: 420,
+            bottom: 260,
+        };
+        let (src, px, py) = compute_live_crop_placement(win, crop, 34, 40).expect("valid");
+        assert_eq!(
+            (src.left, src.top, src.right, src.bottom),
+            (20, 10, 320, 210)
+        );
+        assert_eq!(px, 120);
+        // screen_crop.top (60) - header (34) = 26 -> clamped up to work_top (40).
+        assert_eq!(py, 40);
     }
 }

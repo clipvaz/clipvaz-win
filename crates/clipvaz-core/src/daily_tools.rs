@@ -138,8 +138,24 @@ pub fn anonymize_pii_and_secrets(input: &str) -> (String, usize) {
 
     let mut out_lines = Vec::new();
     for line in input.lines() {
+        let tokens: Vec<&str> = line.split(' ').collect();
         let mut out_tokens = Vec::new();
-        for raw_tok in line.split(' ') {
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let raw_tok = tokens[i];
+            // Join two-part international phone numbers like `+62 812-3456-7890` before matching.
+            if i + 1 < tokens.len() {
+                let (lead1, core1, _) = split_punct(raw_tok);
+                let (_, core2, trail2) = split_punct(tokens[i + 1]);
+                let pair = format!("{core1} {core2}");
+                if core1.starts_with('+') && core1.len() <= 5 && is_single_phone_number(&pair) {
+                    let idx = intern(&mut phone_map, &pair);
+                    count += 1;
+                    out_tokens.push(format!("{lead1}[PHONE_{idx}]{trail2}"));
+                    i += 2;
+                    continue;
+                }
+            }
             let (lead, core, trail) = split_punct(raw_tok);
             let repl = if is_secret_token(core) {
                 count += 1;
@@ -167,6 +183,7 @@ pub fn anonymize_pii_and_secrets(input: &str) -> (String, usize) {
             } else {
                 out_tokens.push(raw_tok.to_owned());
             }
+            i += 1;
         }
         out_lines.push(out_tokens.join(" "));
     }
@@ -212,15 +229,71 @@ fn is_jwt_like(s: &str) -> bool {
     s.starts_with("eyJ") && s.matches('.').count() == 2 && s.len() >= 24
 }
 
-fn is_phone_exact(s: &str) -> bool {
+/// Returns `true` when `raw` is a single phone number (international or local, 10–15 digits).
+/// Rejects negative numbers, unbalanced parentheses, trailing separators, and bare Unix timestamps.
+pub fn is_single_phone_number(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 24 || s.contains('\n') {
+        return false;
+    }
+    if s.starts_with('-') || s.ends_with('-') || s.ends_with('(') {
+        return false;
+    }
     if !s
         .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b' ' | b'(' | b')'))
     {
         return false;
     }
-    let d: usize = s.bytes().filter(u8::is_ascii_digit).count();
-    (10..=15).contains(&d) && (s.starts_with("+62") || s.starts_with("08") || s.starts_with('+'))
+    if s.bytes().skip(1).any(|b| b == b'+') {
+        return false;
+    }
+    let mut depth = 0i32;
+    for b in s.bytes() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    let digits = s.bytes().filter(u8::is_ascii_digit).count();
+    if !(10..=15).contains(&digits) {
+        return false;
+    }
+    // Plain unformatted 10- or 13-digit integers in the Unix epoch range (2001..2100) are timestamps.
+    if s.bytes().all(|b| b.is_ascii_digit())
+        && matches!(digits, 10 | 13)
+        && let Ok(val) = s.parse::<i64>()
+    {
+        let secs = if digits == 13 { val / 1_000 } else { val };
+        if (1_000_000_000..=4_102_444_800).contains(&secs) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `raw` matches an Indonesian mobile number eligible for WhatsApp quick links.
+pub fn is_wa_eligible_phone(raw: &str) -> bool {
+    let s = raw.trim();
+    if !is_single_phone_number(s) {
+        return false;
+    }
+    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+    (10..=14).contains(&digits.len())
+        && (s.starts_with("+62") || digits.starts_with("08") || digits.starts_with("628"))
+}
+
+fn is_phone_exact(s: &str) -> bool {
+    !s.contains(' ')
+        && is_single_phone_number(s)
+        && (s.starts_with("+62") || s.starts_with("08") || s.starts_with('+'))
 }
 
 // ── 3. Terminal & Code Noise Cleaner ─────────────────────────────────────────────────────────

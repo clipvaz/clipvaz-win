@@ -53,12 +53,12 @@ pub(crate) enum SubViewHit {
     SettingsToggleCapture,
     SettingsToggleAutostart,
     SettingsCycleHotkey,
-    SettingsToggleWinV,
     SettingsToggleLocale,
     SettingsCycleUiScale,
     SettingsScreenProtectionMenu,
     SettingsToggleSourceTitle,
     SettingsCycleTextRetention,
+    SetTextRetentionDays(u32),
     SettingsCycleMediaRetention,
     SettingsCleanCache,
     SettingsManageWorkspaces,
@@ -86,6 +86,9 @@ pub(crate) enum SubViewHit {
     OnboardingClearSamples,
     SettingsOpenPrivacyPolicy,
     SettingsOpenTerms,
+    SettingsUpdateAction,
+    SettingsToggleAutoUpdate,
+    SettingsOpenReleasePage,
     LegalDocSwitch(clipvaz_core::legal::LegalDocKind),
     LegalDocCopyText,
 }
@@ -167,6 +170,7 @@ pub(crate) fn paint_subview(
     let foot_h = ctx.dip(FOOTER_H_DIP);
     let m = ctx.dip(12);
 
+    let is_id = ctx.state.is_id();
     let title = match ctx.view_stack.current() {
         Route::MainList => return hits,
         Route::QrView(s) => s.title.as_str(),
@@ -174,7 +178,13 @@ pub(crate) fn paint_subview(
         Route::OcrView(_) => "Text from Image",
         Route::PickView(_) => "Color Picker",
         Route::SnipView(_) => "Screenshot Preview",
-        Route::Settings => "Settings",
+        Route::Settings => {
+            if is_id {
+                "Pengaturan"
+            } else {
+                "Settings"
+            }
+        }
         Route::Onboarding { step } => match step {
             0 => "Quick Setup · 1/3",
             1 => "Quick Setup · 2/3",
@@ -204,21 +214,32 @@ pub(crate) fn paint_subview(
         p.hairline,
         190,
     );
-    let back_rc = RECT {
-        left: m,
-        top: ctx.dip(7),
-        right: m + ctx.dip(58),
-        bottom: hdr_h - ctx.dip(7),
+    let is_onboarding = matches!(ctx.view_stack.current(), Route::Onboarding { .. });
+    let title_left = if is_onboarding {
+        m
+    } else {
+        let back_rc = RECT {
+            left: m,
+            top: ctx.dip(7),
+            right: m + ctx.dip(if is_id { 72 } else { 58 }),
+            bottom: hdr_h - ctx.dip(7),
+        };
+        canvas.rounded_bordered_alpha(back_rc, ctx.dip(6), p.bg, 220, p.card_border, 190);
+        canvas.text_centered(
+            ctx.fonts.small,
+            p.fg,
+            back_rc,
+            if is_id { "← Kembali" } else { "← Back" },
+        );
+        hits.push((back_rc, SubViewHit::Back));
+        back_rc.right + ctx.dip(10)
     };
-    canvas.rounded_bordered_alpha(back_rc, ctx.dip(6), p.bg, 220, p.card_border, 190);
-    canvas.text_centered(ctx.fonts.small, p.fg, back_rc, "← Back");
-    hits.push((back_rc, SubViewHit::Back));
 
     canvas.text(
         ctx.fonts.label,
         p.fg,
         RECT {
-            left: back_rc.right + ctx.dip(10),
+            left: title_left,
             top: ctx.dip(9),
             right: width - m - ctx.dip(36),
             bottom: hdr_h - ctx.dip(7),
@@ -1146,7 +1167,7 @@ pub(crate) fn paint_subview(
             let mut editor_top = bar_y + bar_h + ctx.dip(8);
             if !ocr.loading && !ocr.is_sensitive && !ocr.text.is_empty() {
                 let smart = clipvaz_core::smart_chips::resolve_clip_smart_chips(
-                    clipvaz_core::smart_chips::SmartClipKind::Text,
+                    clipvaz_core::ClipKind::Text,
                     &ocr.text,
                     false,
                     ctx.target_is_terminal,
@@ -1522,8 +1543,8 @@ pub(crate) fn paint_subview(
                 bottom: group_top + (idx + 1) * row_h,
             };
 
-            // ── 1. General (5 rows) ──
-            let g1 = draw_group_frame(canvas, &mut y, "General", 5);
+            // ── 1. General (4 rows) ──
+            let g1 = draw_group_frame(canvas, &mut y, if is_id { "Umum" } else { "General" }, 4);
 
             // 1.0 Start with Windows
             let r = row_rect(g1, 0);
@@ -1534,8 +1555,16 @@ pub(crate) fn paint_subview(
                     r,
                     SettingsRowSpec {
                         icon: "\u{E7E8}",
-                        title: "Start with Windows",
-                        subtitle: "Open quietly in the system tray at login",
+                        title: if is_id {
+                            "Jalankan saat Windows mulai"
+                        } else {
+                            "Start with Windows"
+                        },
+                        subtitle: if is_id {
+                            "Buka diam-diam di system tray saat masuk"
+                        } else {
+                            "Open quietly in the system tray at login"
+                        },
                         destructive: false,
                         top_divider: false,
                         right_reserve_dip: 64,
@@ -1545,16 +1574,13 @@ pub(crate) fn paint_subview(
                 hits.push((r, SubViewHit::SettingsToggleAutostart));
             }
 
-            // 1.1 Open Shortcut
+            // 1.1 Set Shortcut
             let r = row_rect(g1, 1);
             if r.bottom > clip_top && r.top < clip_bot {
-                let hk_lbl = match sc.hotkey_preset.as_str() {
-                    "alt_v" => "Alt + V",
-                    "ctrl_alt_v" => "Ctrl+Alt+V",
-                    "win_shift_v" => "Win+Shift+V",
-                    _ => "Ctrl+Shift+V",
-                };
+                let hk_lbl =
+                    clipvaz_protocol::HotkeyPreset::from_slug_or_default(&sc.hotkey_preset).label();
                 let is_id = ctx.state.is_id();
+                let other_conflict = sc.hotkey_conflict && sc.hotkey_preset != "win_v";
                 paint_settings_group_row(
                     canvas,
                     ctx,
@@ -1562,15 +1588,15 @@ pub(crate) fn paint_subview(
                     SettingsRowSpec {
                         icon: "\u{E765}",
                         title: if is_id {
-                            "Pintasan Buka"
+                            "Atur Pintasan"
                         } else {
-                            "Open Shortcut"
+                            "Set Shortcut"
                         },
-                        subtitle: if sc.hotkey_conflict {
+                        subtitle: if other_conflict {
                             if is_id {
-                                "Pintasan dipakai — klik untuk ganti"
+                                "Dipakai aplikasi lain — klik untuk ganti"
                             } else {
-                                "Shortcut in use — click to switch"
+                                "Used by another app — click to switch"
                             }
                         } else if is_id {
                             "Tekan di mana saja untuk membuka Clipvaz"
@@ -1586,37 +1612,8 @@ pub(crate) fn paint_subview(
                 hits.push((r, SubViewHit::SettingsCycleHotkey));
             }
 
-            // 1.2 Replace Windows Win+V
+            // 1.2 App Language
             let r = row_rect(g1, 2);
-            if r.bottom > clip_top && r.top < clip_bot {
-                let is_id = ctx.state.is_id();
-                paint_settings_group_row(
-                    canvas,
-                    ctx,
-                    r,
-                    SettingsRowSpec {
-                        icon: "\u{E718}",
-                        title: if is_id {
-                            "Ganti Win+V Windows"
-                        } else {
-                            "Replace Windows Win+V"
-                        },
-                        subtitle: if is_id {
-                            "Pakai Clipvaz sebagai clipboard utama"
-                        } else {
-                            "Use Clipvaz instead of Windows clipboard"
-                        },
-                        destructive: false,
-                        top_divider: true,
-                        right_reserve_dip: 64,
-                    },
-                );
-                paint_fluent_toggle(canvas, ctx, r, sc.win_v_override);
-                hits.push((r, SubViewHit::SettingsToggleWinV));
-            }
-
-            // 1.3 App Language
-            let r = row_rect(g1, 3);
             if r.bottom > clip_top && r.top < clip_bot {
                 let is_id = ctx.state.is_id();
                 paint_settings_group_row(
@@ -1645,8 +1642,8 @@ pub(crate) fn paint_subview(
                 hits.push((r, SubViewHit::SettingsToggleLocale));
             }
 
-            // 1.4 Text Size
-            let r = row_rect(g1, 4);
+            // 1.3 Text Size
+            let r = row_rect(g1, 3);
             if r.bottom > clip_top && r.top < clip_bot {
                 let is_id = ctx.state.is_id();
                 paint_settings_group_row(
@@ -1672,7 +1669,12 @@ pub(crate) fn paint_subview(
             }
 
             // ── 2. Preferences (4 rows — smart defaults, technical modes handled automatically) ──
-            let g2 = draw_group_frame(canvas, &mut y, "Preferences", 5);
+            let g2 = draw_group_frame(
+                canvas,
+                &mut y,
+                if is_id { "Preferensi" } else { "Preferences" },
+                5,
+            );
 
             // 2.0 Translate To
             let r = row_rect(g2, 0);
@@ -1683,10 +1685,19 @@ pub(crate) fn paint_subview(
                     .map(|l| l.display_name)
                     .unwrap_or("Indonesian");
                 let tr_sub = if sc.trans_disk_bytes > 0 {
-                    format!(
-                        "Default language · Offline packs: {}",
-                        clipvaz_core::file_list::format_file_size(sc.trans_disk_bytes)
-                    )
+                    if is_id {
+                        format!(
+                            "Bahasa bawaan · Paket offline: {}",
+                            clipvaz_core::file_list::format_file_size(sc.trans_disk_bytes)
+                        )
+                    } else {
+                        format!(
+                            "Default language · Offline packs: {}",
+                            clipvaz_core::file_list::format_file_size(sc.trans_disk_bytes)
+                        )
+                    }
+                } else if is_id {
+                    "Bahasa bawaan untuk terjemahan cepat".to_owned()
                 } else {
                     "Default language for quick translate".to_owned()
                 };
@@ -1696,7 +1707,11 @@ pub(crate) fn paint_subview(
                     r,
                     SettingsRowSpec {
                         icon: "\u{E8C1}",
-                        title: "Translate To",
+                        title: if is_id {
+                            "Terjemahkan ke"
+                        } else {
+                            "Translate To"
+                        },
                         subtitle: &tr_sub,
                         destructive: false,
                         top_divider: false,
@@ -1716,8 +1731,16 @@ pub(crate) fn paint_subview(
                     r,
                     SettingsRowSpec {
                         icon: "\u{EB9F}",
-                        title: "Image Resize Limit",
-                        subtitle: "Max size when resizing copied images",
+                        title: if is_id {
+                            "Batas Ukuran Gambar"
+                        } else {
+                            "Image Resize Limit"
+                        },
+                        subtitle: if is_id {
+                            "Ukuran maksimal saat mengubah ukuran gambar"
+                        } else {
+                            "Max size when resizing copied images"
+                        },
                         destructive: false,
                         top_divider: true,
                         right_reserve_dip: 102,
@@ -1737,15 +1760,25 @@ pub(crate) fn paint_subview(
                     r,
                     SettingsRowSpec {
                         icon: "\u{E8CB}",
-                        title: "Sort History By",
-                        subtitle: "Order clips by latest copied or most used",
+                        title: if is_id {
+                            "Urutkan Riwayat"
+                        } else {
+                            "Sort History By"
+                        },
+                        subtitle: if is_id {
+                            "Urutkan klip dari terbaru atau terpopuler"
+                        } else {
+                            "Order clips by latest copied or most used"
+                        },
                         destructive: false,
                         top_divider: true,
                         right_reserve_dip: 112,
                     },
                 );
                 let sort_lbl = if ctx.state.sort_most_used {
-                    "Most Used"
+                    if is_id { "Terpopuler" } else { "Most Used" }
+                } else if is_id {
+                    "Terbaru"
                 } else {
                     "Recent"
                 };
@@ -1835,7 +1868,7 @@ pub(crate) fn paint_subview(
             // ── 3. Privacy & Data (9 rows — screen protection & backup cleanly grouped) ──
             let g3 = draw_group_frame(canvas, &mut y, "Privacy & Data", 9);
 
-            // 3.0 Save Clipboard History
+            // 3.0 Clipboard History
             let r = row_rect(g3, 0);
             if r.bottom > clip_top && r.top < clip_bot {
                 let is_paused = ctx.state.paused_until_ms.is_some();
@@ -1847,7 +1880,7 @@ pub(crate) fn paint_subview(
                     r,
                     SettingsRowSpec {
                         icon: "\u{E81C}",
-                        title: "Save Clipboard History",
+                        title: "Clipboard History",
                         subtitle: if is_paused {
                             "Paused — toggle on to resume saving"
                         } else if is_active {
@@ -1977,7 +2010,7 @@ pub(crate) fn paint_subview(
                     SettingsRowSpec {
                         icon: "\u{E8B7}",
                         title: "Backup & Restore",
-                        subtitle: "Protected backup or JSON settings",
+                        subtitle: "Export or restore settings",
                         destructive: false,
                         top_divider: true,
                         right_reserve_dip: 196,
@@ -2024,7 +2057,7 @@ pub(crate) fn paint_subview(
                     },
                 );
                 let td_lbl = if sc.retention_text_days == 0 {
-                    "Forever".to_owned()
+                    "Unlimited".to_owned()
                 } else {
                     format!("{} days", sc.retention_text_days)
                 };
@@ -2049,7 +2082,7 @@ pub(crate) fn paint_subview(
                     },
                 );
                 let md_lbl = if sc.retention_media_days == 0 {
-                    "Forever".to_owned()
+                    "Unlimited".to_owned()
                 } else {
                     format!("{} days", sc.retention_media_days)
                 };
@@ -2106,8 +2139,9 @@ pub(crate) fn paint_subview(
             let r = row_rect(g4, 1);
             if r.bottom > clip_top && r.top < clip_bot {
                 let total_ram = sc.daemon_ram_bytes.saturating_add(sc.ui_ram_bytes);
-                let health_sub = if sc.hotkey_conflict {
-                    "Shortcut conflict detected — click Open Shortcut above".to_owned()
+                let other_conflict = sc.hotkey_conflict && sc.hotkey_preset != "win_v";
+                let health_sub = if other_conflict {
+                    "Pick another shortcut in Set Shortcut above".to_owned()
                 } else {
                     format!(
                         "Healthy · {} memory used",
@@ -2122,7 +2156,7 @@ pub(crate) fn paint_subview(
                         icon: "\u{E950}",
                         title: "Health & Setup",
                         subtitle: &health_sub,
-                        destructive: sc.hotkey_conflict,
+                        destructive: false,
                         top_divider: true,
                         right_reserve_dip: 104,
                     },
@@ -2168,7 +2202,83 @@ pub(crate) fn paint_subview(
                 hits.push((r, SubViewHit::SettingsManageWorkspaces));
             }
 
-            // ── 6. Legal & About (2 compact rows) ──
+            // ── 6. Updates (3 compact rows) ──
+            let g_upd = draw_group_frame(canvas, &mut y, "Updates", 3);
+            let us = &sc.update_status;
+            let row = crate::update_ui::format_update_row(us);
+            let r = row_rect(g_upd, 0);
+            if r.bottom > clip_top && r.top < clip_bot {
+                paint_settings_group_row(
+                    canvas,
+                    ctx,
+                    r,
+                    SettingsRowSpec {
+                        icon: "\u{E895}",
+                        title: "Software Update",
+                        subtitle: &row.subtitle,
+                        destructive: row.destructive,
+                        top_divider: false,
+                        right_reserve_dip: row.pill_width_dip + 20,
+                    },
+                );
+                paint_settings_pill_wide(
+                    canvas,
+                    ctx,
+                    r,
+                    row.pill_label,
+                    ctx.dip(row.pill_width_dip),
+                    row.destructive,
+                );
+                hits.push((r, SubViewHit::SettingsUpdateAction));
+            }
+            let r = row_rect(g_upd, 1);
+            if r.bottom > clip_top && r.top < clip_bot {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(us.last_check_ms);
+                let last_chk =
+                    crate::update_ui::format_last_checked_subtitle(us.last_check_ms, now_ms);
+                paint_settings_group_row(
+                    canvas,
+                    ctx,
+                    r,
+                    SettingsRowSpec {
+                        icon: "\u{E823}",
+                        title: "Check Automatically",
+                        subtitle: &last_chk,
+                        destructive: false,
+                        top_divider: true,
+                        right_reserve_dip: 58,
+                    },
+                );
+                paint_fluent_toggle(canvas, ctx, r, us.auto_check_enabled);
+                hits.push((r, SubViewHit::SettingsToggleAutoUpdate));
+            }
+            let r = row_rect(g_upd, 2);
+            if r.bottom > clip_top && r.top < clip_bot {
+                let rel_sub = match us.latest_version.as_deref() {
+                    Some(ver) => format!("Open {ver} release notes on GitHub"),
+                    None => "Open clipvaz/clipvaz-win releases on GitHub".to_owned(),
+                };
+                paint_settings_group_row(
+                    canvas,
+                    ctx,
+                    r,
+                    SettingsRowSpec {
+                        icon: "\u{E8A7}",
+                        title: "Release Notes",
+                        subtitle: &rel_sub,
+                        destructive: false,
+                        top_divider: true,
+                        right_reserve_dip: 102,
+                    },
+                );
+                paint_settings_pill_wide(canvas, ctx, r, "Open GitHub", ctx.dip(84), false);
+                hits.push((r, SubViewHit::SettingsOpenReleasePage));
+            }
+
+            // ── 7. Legal & About (2 compact rows) ──
             let g6 = draw_group_frame(canvas, &mut y, "Legal & About", 2);
             let r = row_rect(g6, 0);
             if r.bottom > clip_top && r.top < clip_bot {
@@ -2241,7 +2351,11 @@ pub(crate) fn paint_subview(
                     right: width - m,
                     bottom: height - ctx.dip(6),
                 },
-                "Changes save automatically · Scroll for more · Esc Back",
+                if is_id {
+                    "Perubahan tersimpan otomatis · Gulir untuk lainnya · Esc Kembali"
+                } else {
+                    "Changes save automatically · Scroll for more · Esc Back"
+                },
             );
         }
         Route::LegalDoc(kind) => {
@@ -2420,15 +2534,15 @@ pub(crate) fn paint_subview(
             let (heading, sub) = match *step {
                 0 => (
                     "Welcome to Clipvaz",
-                    "Confirm your global hotkey and core shortcuts (< 30 seconds).",
+                    "Confirm your shortcut and startup preference (< 30 seconds).",
                 ),
                 1 => (
-                    "Privacy & Retention Guard",
-                    "Private copies stay out of history and disk stays lean automatically.",
+                    "Privacy & History Retention",
+                    "Local-only by default. Choose how long to keep your text history.",
                 ),
                 _ => (
                     "Try Smart Inspector",
-                    "Add 3 sample clips to see color swatches, unit conversion, and URL cleaning.",
+                    "Add 3 sample clips to preview swatches, conversions, and URL cleaning.",
                 ),
             };
             canvas.text(
@@ -2484,16 +2598,14 @@ pub(crate) fn paint_subview(
                 0 => {
                     let g = card_box(canvas, y, 3);
                     let r0 = ob_row(g, 0);
-                    let hk_lbl = match sc.hotkey_preset.as_str() {
-                        "alt_v" => "Alt + V",
-                        "ctrl_alt_v" => "Ctrl+Alt+V",
-                        "win_shift_v" => "Win+Shift+V",
-                        _ => "Ctrl+Shift+V",
-                    };
-                    let hk_sub = if sc.hotkey_conflict {
-                        format!("{hk_lbl} — conflict detected, click to change")
+                    let hk_lbl =
+                        clipvaz_protocol::HotkeyPreset::from_slug_or_default(&sc.hotkey_preset)
+                            .label();
+                    let other_conflict = sc.hotkey_conflict && sc.hotkey_preset != "win_v";
+                    let hk_sub = if other_conflict {
+                        format!("{hk_lbl} is in use — click Change")
                     } else {
-                        format!("{hk_lbl} (press anytime to open)")
+                        format!("{hk_lbl} — press anywhere to open")
                     };
                     paint_settings_group_row(
                         canvas,
@@ -2501,15 +2613,32 @@ pub(crate) fn paint_subview(
                         r0,
                         SettingsRowSpec {
                             icon: "\u{E765}",
-                            title: "Open Shortcut",
+                            title: "Set Shortcut",
                             subtitle: &hk_sub,
-                            destructive: sc.hotkey_conflict,
+                            destructive: false,
                             top_divider: false,
                             right_reserve_dip: 88,
                         },
                     );
-                    paint_settings_pill_wide(canvas, ctx, r0, "Change", ctx.dip(68), false);
-                    hits.push((r0, SubViewHit::SettingsCycleHotkey));
+                    let ph = ctx.dip(24);
+                    let py = (r0.top + r0.bottom - ph) / 2;
+                    let change_w = ctx.dip(64);
+                    let change_rc = RECT {
+                        left: r0.right - ctx.dip(12) - change_w,
+                        top: py,
+                        right: r0.right - ctx.dip(12),
+                        bottom: py + ph,
+                    };
+                    canvas.rounded_bordered_alpha(
+                        change_rc,
+                        ctx.dip(6),
+                        p.bg,
+                        225,
+                        p.card_border,
+                        190,
+                    );
+                    canvas.text_centered(ctx.fonts.micro, p.fg, change_rc, "Change");
+                    hits.push((change_rc, SubViewHit::SettingsCycleHotkey));
 
                     let r1 = ob_row(g, 1);
                     paint_settings_group_row(
@@ -2535,8 +2664,8 @@ pub(crate) fn paint_subview(
                         r2,
                         SettingsRowSpec {
                             icon: "\u{E946}",
-                            title: "3 Core Shortcuts",
-                            subtitle: "Space preview  ·  ? guide  ·  / tools  ·  Esc back",
+                            title: "Essential Shortcuts",
+                            subtitle: "Space preview · ? guide · / tools · Esc back",
                             destructive: false,
                             top_divider: true,
                             right_reserve_dip: 16,
@@ -2544,7 +2673,23 @@ pub(crate) fn paint_subview(
                     );
                 }
                 1 => {
-                    let g = card_box(canvas, y, 3);
+                    let ret_card_h = row_h + ctx.dip(38);
+                    let g_top = y;
+                    let g_bot = g_top + row_h + ret_card_h;
+                    let g = RECT {
+                        left: m,
+                        top: g_top,
+                        right: width - m,
+                        bottom: g_bot,
+                    };
+                    canvas.rounded_bordered_alpha(
+                        g,
+                        ctx.dip(10),
+                        p.card_well,
+                        210,
+                        p.card_border,
+                        190,
+                    );
                     let r0 = ob_row(g, 0);
                     paint_settings_group_row(
                         canvas,
@@ -2552,8 +2697,8 @@ pub(crate) fn paint_subview(
                         r0,
                         SettingsRowSpec {
                             icon: "\u{E72E}",
-                            title: "Private by Default",
-                            subtitle: "Automatically skips password managers & private tabs",
+                            title: "Clipboard History",
+                            subtitle: "Local-only · skips password managers & private tabs",
                             destructive: false,
                             top_divider: false,
                             right_reserve_dip: 64,
@@ -2564,7 +2709,6 @@ pub(crate) fn paint_subview(
                     hits.push((r0, SubViewHit::SettingsToggleCapture));
 
                     let r1 = ob_row(g, 1);
-                    let ret_lbl = format!("{}d", sc.retention_text_days);
                     paint_settings_group_row(
                         canvas,
                         ctx,
@@ -2572,37 +2716,59 @@ pub(crate) fn paint_subview(
                         SettingsRowSpec {
                             icon: "\u{E823}",
                             title: "Keep History For",
-                            subtitle: "Favorites are never deleted",
+                            subtitle: "Favorites are never deleted automatically",
                             destructive: false,
                             top_divider: true,
-                            right_reserve_dip: 78,
+                            right_reserve_dip: 16,
                         },
                     );
-                    paint_settings_pill_wide(canvas, ctx, r1, &ret_lbl, ctx.dip(58), false);
-                    hits.push((r1, SubViewHit::SettingsCycleTextRetention));
 
-                    let r2 = ob_row(g, 2);
-                    paint_settings_group_row(
-                        canvas,
-                        ctx,
-                        r2,
-                        SettingsRowSpec {
-                            icon: "\u{E756}",
-                            title: "Safe Paste & Window Title",
-                            subtitle: "Saves source tab context; click to toggle",
-                            destructive: false,
-                            top_divider: true,
-                            right_reserve_dip: 64,
-                        },
-                    );
-                    paint_fluent_toggle(canvas, ctx, r2, sc.source_title_enabled);
-                    hits.push((r2, SubViewHit::SettingsToggleSourceTitle));
+                    const RET_CHOICES: [(u32, &str); 4] =
+                        [(30, "30d"), (90, "90d"), (180, "180d"), (0, "Unlimited")];
+                    let pill_left = g.left + ctx.dip(48);
+                    let pill_right = g.right - ctx.dip(12);
+                    let gap = ctx.dip(6);
+                    let chip_h = ctx.dip(26);
+                    let chip_y = r1.bottom + ctx.dip(2);
+                    let avail = (pill_right - pill_left - gap * 3).max(ctx.dip(160));
+                    let chip_w = avail / 4;
+                    for (idx, (days, lbl)) in RET_CHOICES.iter().enumerate() {
+                        let x0 = pill_left + idx as i32 * (chip_w + gap);
+                        let x1 = if idx == 3 { pill_right } else { x0 + chip_w };
+                        let chip_rc = RECT {
+                            left: x0,
+                            top: chip_y,
+                            right: x1,
+                            bottom: chip_y + chip_h,
+                        };
+                        let active = sc.retention_text_days == *days;
+                        if active {
+                            canvas.rounded_rect_alpha(chip_rc, ctx.dip(6), p.accent, 235);
+                            canvas.text_centered(
+                                ctx.fonts.micro,
+                                contrast_ink(p.accent),
+                                chip_rc,
+                                lbl,
+                            );
+                        } else {
+                            canvas.rounded_bordered_alpha(
+                                chip_rc,
+                                ctx.dip(6),
+                                p.bg,
+                                215,
+                                p.card_border,
+                                185,
+                            );
+                            canvas.text_centered(ctx.fonts.micro, p.fg, chip_rc, lbl);
+                        }
+                        hits.push((chip_rc, SubViewHit::SetTextRetentionDays(*days)));
+                    }
 
                     let link_rc = RECT {
                         left: m,
-                        top: g.bottom + ctx.dip(8),
+                        top: g.bottom + ctx.dip(10),
                         right: m + ctx.dip(172),
-                        bottom: g.bottom + ctx.dip(28),
+                        bottom: g.bottom + ctx.dip(30),
                     };
                     canvas.text(
                         ctx.fonts.micro,
@@ -2620,13 +2786,29 @@ pub(crate) fn paint_subview(
                         ctx,
                         r0,
                         SettingsRowSpec {
-                            icon: "\u{E790}",
+                            icon: "",
                             title: "#10B981",
-                            subtitle: "Color swatch preview & format converter",
+                            subtitle: "Emerald color swatch & format converter",
                             destructive: false,
                             top_divider: false,
                             right_reserve_dip: 16,
                         },
+                    );
+                    let sw_sz = ctx.dip(22);
+                    let sw_x = r0.left + ctx.dip(14);
+                    let sw_y = (r0.top + r0.bottom - sw_sz) / 2;
+                    canvas.rounded_bordered_alpha(
+                        RECT {
+                            left: sw_x,
+                            top: sw_y,
+                            right: sw_x + sw_sz,
+                            bottom: sw_y + sw_sz,
+                        },
+                        ctx.dip(5),
+                        0x10B981,
+                        255,
+                        p.card_border,
+                        180,
                     );
                     let r1 = ob_row(g, 1);
                     paint_settings_group_row(
@@ -2657,8 +2839,12 @@ pub(crate) fn paint_subview(
                         },
                     );
                     y = g.bottom + card_gap + ctx.dip(6);
-                    let bw = ctx.dip(144);
                     let bh = ctx.dip(30);
+                    let has_samples = ctx.state.items.iter().any(|i| {
+                        let pv = i.preview.as_str();
+                        pv.contains("#10B981") || pv.contains("clipvaz.app/docs")
+                    });
+                    let bw = ctx.dip(if has_samples { 150 } else { 144 });
                     let seed_rc = RECT {
                         left: m,
                         top: y,
@@ -2671,20 +2857,21 @@ pub(crate) fn paint_subview(
                         right: seed_rc.right + ctx.dip(8) + ctx.dip(116),
                         bottom: y + bh,
                     };
-                    let has_samples = ctx.state.items.iter().any(|i| {
-                        let pv = i.preview.as_str();
-                        pv.contains("#10B981") || pv.contains("clipvaz.app/docs")
-                    });
-                    canvas.rounded_rect_alpha(seed_rc, ctx.dip(7), p.accent, 235);
-                    canvas.text_centered(
-                        ctx.fonts.small,
-                        contrast_ink(p.accent),
-                        seed_rc,
-                        "Add 3 Sample Clips",
-                    );
-                    hits.push((seed_rc, SubViewHit::OnboardingSeedSamples));
-
                     if has_samples {
+                        canvas.rounded_bordered_alpha(
+                            seed_rc,
+                            ctx.dip(7),
+                            p.card_well,
+                            225,
+                            p.accent,
+                            180,
+                        );
+                        canvas.text_centered(
+                            ctx.fonts.small,
+                            p.accent,
+                            seed_rc,
+                            "✓ 3 Samples Added",
+                        );
                         canvas.rounded_bordered_alpha(
                             clr_rc,
                             ctx.dip(7),
@@ -2695,8 +2882,31 @@ pub(crate) fn paint_subview(
                         );
                         canvas.text_centered(ctx.fonts.small, p.fg, clr_rc, "Clear Samples");
                         hits.push((clr_rc, SubViewHit::OnboardingClearSamples));
+                    } else {
+                        canvas.rounded_rect_alpha(seed_rc, ctx.dip(7), p.accent, 235);
+                        canvas.text_centered(
+                            ctx.fonts.small,
+                            contrast_ink(p.accent),
+                            seed_rc,
+                            "Add 3 Sample Clips",
+                        );
+                        hits.push((seed_rc, SubViewHit::OnboardingSeedSamples));
                     }
                 }
+            }
+
+            if let Some(ref notice) = ctx.state.notice {
+                canvas.text(
+                    ctx.fonts.micro,
+                    p.accent,
+                    RECT {
+                        left: m,
+                        top: foot_top - ctx.dip(24),
+                        right: width - m,
+                        bottom: foot_top - ctx.dip(6),
+                    },
+                    notice,
+                );
             }
 
             // Footer navigation: Skip | Back | Next / Done

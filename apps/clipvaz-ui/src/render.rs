@@ -574,6 +574,70 @@ impl Canvas {
         src_h: u32,
         src_bgra: &[u8],
     ) {
+        self.blit_bgra_rounded_zoomed(r, radius, src_w, src_h, src_bgra, 1.0, 0.0, 0.0);
+    }
+
+    /// Fills a rounded rectangle with a light/dark checkerboard for transparent image previews.
+    pub fn fill_checkerboard_rounded(
+        &mut self,
+        r: RECT,
+        radius: i32,
+        tile_px: i32,
+        c1: u32,
+        c2: u32,
+    ) {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let tile = tile_px.max(4);
+        let rad = radius.min(w / 2).min(h / 2).max(0);
+        let x0 = r.left.max(0);
+        let y0 = r.top.max(self.clip_y_min);
+        let x1 = r.right.min(self.width);
+        let y1 = r.bottom.min(self.clip_y_max);
+        for y in y0..y1 {
+            let dy = (rad - (y - r.top).min(r.bottom - 1 - y)).max(0);
+            let ty = (y - r.top) / tile;
+            for x in x0..x1 {
+                let dx = (rad - (x - r.left).min(r.right - 1 - x)).max(0);
+                let cov = if dx == 0 || dy == 0 {
+                    255u32
+                } else {
+                    let dist = (dx as f32 - 0.5).hypot(dy as f32 - 0.5);
+                    ((rad as f32 + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u32
+                };
+                if cov == 0 {
+                    continue;
+                }
+                let tx = (x - r.left) / tile;
+                let color = if (tx + ty) % 2 == 0 { c1 } else { c2 };
+                let ptr = unsafe { self.pixels.add((y * self.width + x) as usize) };
+                if cov == 255 {
+                    unsafe { *ptr = premultiply(color, 255) };
+                } else {
+                    let dst = unsafe { *ptr };
+                    unsafe { *ptr = over(color, cov, dst) };
+                }
+            }
+        }
+    }
+
+    /// Blits a premultiplied BGRA8 image into `r` using a relative `zoom` factor (`1.0` = fit)
+    /// and pixel pan offset `(pan_x, pan_y)` clipped to `r` with anti-aliased rounded corners.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_bgra_rounded_zoomed(
+        &mut self,
+        r: RECT,
+        radius: i32,
+        src_w: u32,
+        src_h: u32,
+        src_bgra: &[u8],
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) {
         let box_w = r.right - r.left;
         let box_h = r.bottom - r.top;
         if box_w <= 0 || box_h <= 0 || src_w == 0 || src_h == 0 {
@@ -585,23 +649,36 @@ impl Canvas {
         if src_bgra.len() < expected {
             return;
         }
-        // Aspect-preserving contain-fit centered inside `r` so screenshots never distort.
+        let eff_zoom = zoom.clamp(0.1, 10.0);
         let fit = fit_rect_contain(r, src_w, src_h);
-        let fit_w = (fit.right - fit.left).max(1);
-        let fit_h = (fit.bottom - fit.top).max(1);
-        let x0 = fit.left.max(0);
-        let y0 = fit.top.max(self.clip_y_min);
-        let x1 = fit.right.min(self.width);
-        let y1 = fit.bottom.min(self.clip_y_max);
+        let is_fit = (eff_zoom - 1.0).abs() < 0.005 && pan_x.abs() < 0.5 && pan_y.abs() < 0.5;
+        let clip_r = if is_fit { fit } else { r };
+        let draw_w = ((fit.right - fit.left) as f32 * eff_zoom).max(1.0);
+        let draw_h = ((fit.bottom - fit.top) as f32 * eff_zoom).max(1.0);
+        let cx = (r.left + r.right) as f32 * 0.5 + pan_x;
+        let cy = (r.top + r.bottom) as f32 * 0.5 + pan_y;
+        let dl = cx - draw_w * 0.5;
+        let dt = cy - draw_h * 0.5;
+        let x0 = (dl.floor() as i32).max(clip_r.left).max(0);
+        let y0 = (dt.floor() as i32).max(clip_r.top).max(self.clip_y_min);
+        let x1 = ((dl + draw_w).ceil() as i32)
+            .min(clip_r.right)
+            .min(self.width);
+        let y1 = ((dt + draw_h).ceil() as i32)
+            .min(clip_r.bottom)
+            .min(self.clip_y_max);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let rad = radius.min(fit_w / 2).min(fit_h / 2).max(0);
+        let rad = radius
+            .min((clip_r.right - clip_r.left) / 2)
+            .min((clip_r.bottom - clip_r.top) / 2)
+            .max(0);
         for y in y0..y1 {
-            let dy = (rad - (y - fit.top).min(fit.bottom - 1 - y)).max(0);
-            let fy = ((y - fit.top) as f32 + 0.5) * src_h as f32 / fit_h as f32 - 0.5;
+            let dy = (rad - (y - clip_r.top).min(clip_r.bottom - 1 - y)).max(0);
+            let fy = ((y as f32 + 0.5) - dt) * src_h as f32 / draw_h - 0.5;
             for x in x0..x1 {
-                let dx = (rad - (x - fit.left).min(fit.right - 1 - x)).max(0);
+                let dx = (rad - (x - clip_r.left).min(clip_r.right - 1 - x)).max(0);
                 let cov = if dx == 0 || dy == 0 {
                     255u32
                 } else {
@@ -611,9 +688,8 @@ impl Canvas {
                 if cov == 0 {
                     continue;
                 }
-                let fx = ((x - fit.left) as f32 + 0.5) * src_w as f32 / fit_w as f32 - 0.5;
+                let fx = ((x as f32 + 0.5) - dl) * src_w as f32 / draw_w - 0.5;
                 let (sb, sg, sr, sa) = sample_bgra_bilinear(src_bgra, src_w, src_h, fx, fy);
-
                 let ptr = unsafe { self.pixels.add((y * self.width + x) as usize) };
                 if cov == 255 && sa == 255 {
                     unsafe { *ptr = (255 << 24) | (sr << 16) | (sg << 8) | sb };
@@ -637,6 +713,53 @@ impl Canvas {
     /// Draws an opaque rounded rectangle with a crisp 1px hairline border.
     pub fn rounded_bordered(&mut self, r: RECT, radius: i32, fill: u32, border: u32) {
         self.rounded_bordered_alpha(r, radius, fill, 255, border, 255);
+    }
+
+    /// Draws live Annotate tool shape preview clamped to `img_rc` reusing core BGRA8 rasterizers.
+    pub(crate) fn draw_annotate_preview(
+        &mut self,
+        img_rc: RECT,
+        tool: clipvaz_core::image_dib::AnnotateTool,
+        p0: (i32, i32),
+        p1: (i32, i32),
+        rgb: u32,
+    ) {
+        use clipvaz_core::image_dib::{
+            AnnotateTool, draw_arrow_bgra, draw_ellipse_outline_bgra, draw_highlight_rect_bgra,
+            draw_line_bgra, draw_rect_outline_bgra,
+        };
+        if self.pixels.is_null() || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let max_x = img_rc.right.saturating_sub(1).max(img_rc.left);
+        let max_y = img_rc.bottom.saturating_sub(1).max(img_rc.top);
+        let c0 = (
+            p0.0.clamp(img_rc.left, max_x),
+            p0.1.clamp(img_rc.top, max_y),
+        );
+        let c1 = (
+            p1.0.clamp(img_rc.left, max_x),
+            p1.1.clamp(img_rc.top, max_y),
+        );
+        let bounds = [
+            c0.0.min(c1.0).max(0) as u32,
+            c0.1.min(c1.1).max(0) as u32,
+            c0.0.max(c1.0).max(0) as u32,
+            c0.1.max(c1.1).max(0) as u32,
+        ];
+        let dims = (self.width as u32, self.height as u32);
+        let len = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels as *mut u8, len) };
+        match tool {
+            AnnotateTool::Blur => {}
+            AnnotateTool::Arrow => draw_arrow_bgra(buf, dims, c0, c1, 2, rgb),
+            AnnotateTool::Line => draw_line_bgra(buf, dims, c0, c1, 2, rgb, 255),
+            AnnotateTool::Rect => draw_rect_outline_bgra(buf, dims, bounds, 2, rgb),
+            AnnotateTool::Ellipse => draw_ellipse_outline_bgra(buf, dims, bounds, 2, rgb),
+            AnnotateTool::Highlight => draw_highlight_rect_bgra(buf, dims, bounds, rgb, 88),
+        }
     }
 
     /// Draws a horizontal/vertical hairline with premultiplied alpha.

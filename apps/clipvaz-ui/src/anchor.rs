@@ -259,6 +259,31 @@ fn uia_text_pattern2_caret(elem: *mut c_void) -> Option<RECT> {
     }
 }
 
+/// Returns the visual frame bounds of `hwnd` excluding invisible Windows 11 drop shadows,
+/// falling back to `GetWindowRect` if DWM composition is unavailable.
+pub(crate) fn get_extended_window_bounds(hwnd: HWND) -> Option<RECT> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    let hr = unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd,
+            windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut rc).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr >= 0 && rc.right > rc.left && rc.bottom > rc.top {
+        return Some(rc);
+    }
+    if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
 /// Tier 3: Focused child control rect when distinct from the top-level window.
 fn focused_child_rect(prior_hwnd: HWND) -> Option<RECT> {
     if prior_hwnd.is_null() {
@@ -278,10 +303,7 @@ fn focused_child_rect(prior_hwnd: HWND) -> Option<RECT> {
     {
         return None;
     }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(gti.hwndFocus, &mut rc) } == 0 {
-        return None;
-    }
+    let rc = get_extended_window_bounds(gti.hwndFocus)?;
     let h = rc.bottom - rc.top;
     if h > 8 && h <= 160 { Some(rc) } else { None }
 }
@@ -379,5 +401,6 @@ mod tests {
             place_popup_near_anchor(low_caret, 420, 412, 6, work),
             (1500, 482)
         );
+        assert!(get_extended_window_bounds(null_mut()).is_none());
     }
 }

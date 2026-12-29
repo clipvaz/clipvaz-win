@@ -75,22 +75,7 @@ fn bounded_worker_threads() -> usize {
 /// Resolves the isolated local add-on directory (`%LOCALAPPDATA%\Clipvaz\addons\translate`,
 /// or `CLIPVAZ_ADDON_DIR` for isolated headless E2E tests).
 pub fn addon_root_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("CLIPVAZ_ADDON_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local_app_data.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("Clipvaz")
-                .join("addons")
-                .join("translate");
-        }
-    }
-    std::env::temp_dir().join("clipvaz-addons-translate")
+    crate::addon_installer::addon_dir_from_env("CLIPVAZ_ADDON_DIR", "translate")
 }
 
 /// Locates `clipvaz-ml.exe` in the add-on folder or next to the daemon executable.
@@ -161,19 +146,7 @@ fn resolve_model_dir(
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| dir_size_bytes(&entry.path()))
-        .sum()
+    crate::os_artifacts::dir_disk_bytes_recursive(path)
 }
 
 /// Inspects current offline translation add-on installation status without spawning any worker.

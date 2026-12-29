@@ -199,7 +199,9 @@ pub fn apply_syntax_colors(
         return;
     }
     let spans = lang
-        .filter(|_| !text.is_empty())
+        .filter(|_| {
+            !text.is_empty() && clipvaz_core::rich_preview::should_highlight_payload(text.len())
+        })
         .map(|l| build_highlight_spans(text, l, dark, base_fg_rgb))
         .unwrap_or_default();
 

@@ -1,4 +1,4 @@
-//! Lean call-by-need file converter runner (`Wave 1`: zero idle threads, zero startup probes).
+//! Lean call-by-need file converter runner (zero idle threads, zero startup probes).
 //! Enforces:
 //! - Strict Windows safety guards (OneDrive Cloud-Only `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`,
 //!   UNC network path confirmation, free disk budget check, non-zero file check).
@@ -27,8 +27,8 @@ use clipvaz_core::role_tools::{optimize_svg, svg_to_css_data_uri};
 use clipvaz_core::zip_write::{ZipWriteEntry, build_stored_zip, sanitize_zip_entry_name};
 use clipvaz_protocol::{WireConvertKind, WireConvertState, WireConvertStatus};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, GetDiskFreeSpaceExW,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES,
 };
 
 use crate::pdf_compress::{
@@ -79,23 +79,6 @@ pub fn is_cloud_only_file(path: &Path) -> bool {
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES
         && (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0
-}
-
-pub(crate) fn free_disk_bytes(dir: &Path) -> Option<u64> {
-    let wide: Vec<u16> = OsStr::new(dir.as_os_str())
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut avail: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut avail,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(avail)
 }
 
 pub fn convert_tmp_dir() -> PathBuf {
@@ -180,7 +163,7 @@ impl ConvertJobRegistry {
         }
 
         let tmp_dir = convert_tmp_dir();
-        if let Some(avail) = free_disk_bytes(&tmp_dir)
+        if let Some(avail) = crate::os_artifacts::free_disk_bytes(&tmp_dir)
             && let Err(e) = check_disk_budget(avail, total_bytes)
         {
             return failed_status(params.job_id, &e.message());

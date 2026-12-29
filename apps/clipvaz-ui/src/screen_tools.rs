@@ -183,6 +183,7 @@ fn ensure_overlay_class() {
 struct OverlayResult {
     picked_rgb: Option<u32>,
     crop: Option<(u32, u32, Vec<u8>)>,
+    snipped_screen_rect: Option<RECT>,
 }
 
 fn run_overlay(mode: OverlayMode) -> Option<OverlayResult> {
@@ -256,11 +257,38 @@ fn run_overlay(mode: OverlayMode) -> Option<OverlayResult> {
         DestroyWindow(hwnd);
     }
 
+    let (vx_off, vy_off) = (state.snap.vx, state.snap.vy);
+    let snipped_screen_rect = state.snipped_rect.map(|r| RECT {
+        left: r.left + vx_off,
+        top: r.top + vy_off,
+        right: r.right + vx_off,
+        bottom: r.bottom + vy_off,
+    });
     let crop = state.snipped_rect.and_then(|r| state.snap.crop_bgra(r));
     Some(OverlayResult {
         picked_rgb: state.picked_rgb,
         crop,
+        snipped_screen_rect,
     })
+}
+
+/// Runs the ephemeral fullscreen region selector and resolves the underlying top-level window
+/// (`GA_ROOT`) plus screen coordinates for a live DWM crop sticker (`/pin`).
+pub fn capture_screen_region_target() -> Option<(usize, RECT)> {
+    let rc = run_overlay(OverlayMode::SnipOcr)?.snipped_screen_rect?;
+    let center = POINT {
+        x: (rc.left + rc.right) / 2,
+        y: (rc.top + rc.bottom) / 2,
+    };
+    let hit = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(center) };
+    if hit.is_null() {
+        return None;
+    }
+    let root = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(hit, 2 /* GA_ROOT */)
+    };
+    let target = if root.is_null() { hit } else { root };
+    Some((target as usize, rc))
 }
 
 /// Runs the ephemeral fullscreen Eyedropper with 9×9 zoom loupe and returns `0xRRGGBB` on click.

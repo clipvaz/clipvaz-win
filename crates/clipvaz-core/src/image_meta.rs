@@ -203,7 +203,7 @@ fn should_drop_png_chunk_ai(ctype: &[u8; 4], data: &[u8]) -> bool {
 }
 
 /// Parses TIFF EXIF Orientation tag (`0x0112`) from an `APP1` `"Exif\0\0"` payload.
-fn extract_exif_orientation(exif_payload: &[u8]) -> Option<u16> {
+pub fn extract_exif_orientation(exif_payload: &[u8]) -> Option<u16> {
     let tiff = exif_payload.strip_prefix(b"Exif\0\0")?;
     if tiff.len() < 8 {
         return None;
@@ -248,7 +248,195 @@ fn extract_exif_orientation(exif_payload: &[u8]) -> Option<u16> {
     None
 }
 
-/// Builds a minimal privacy-clean `APP1` EXIF segment containing only Orientation (`0x0112`).
+/// Shared bounded JPEG segment walker (stops at SOS `0xDA` or EOI `0xD9`).
+/// Guaranteed to terminate because `pos` strictly advances past each marker.
+fn walk_jpeg_segments<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(u8, usize, usize, &'a [u8]) -> Result<bool, &'static str>,
+) -> Result<bool, &'static str> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("Invalid JPEG header");
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return Err("Malformed JPEG marker stream");
+        }
+        let marker_start = pos;
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err("Truncated JPEG marker");
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return visit(marker, marker_start, pos, &[]);
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            if !visit(marker, marker_start, pos, &[])? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let len_end = pos.checked_add(2).ok_or("Truncated JPEG segment length")?;
+        if len_end > bytes.len() {
+            return Err("Truncated JPEG segment length");
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 {
+            return Err("Invalid JPEG segment length");
+        }
+        let seg_end = pos.checked_add(seg_len).ok_or("JPEG segment overflow")?;
+        if seg_end > bytes.len() {
+            return Err("Truncated JPEG segment payload");
+        }
+        if !visit(marker, marker_start, seg_end, &bytes[len_end..seg_end])? {
+            return Ok(false);
+        }
+        pos = seg_end;
+    }
+    Ok(false)
+}
+
+/// Read-only camera metadata extracted from JPEG EXIF (never exposes GPS coordinates).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExifSummary {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub date_time: Option<String>,
+    pub has_gps: bool,
+}
+
+impl ExifSummary {
+    pub fn format_compact(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        match (&self.make, &self.model) {
+            (Some(mk), Some(md)) if md.to_ascii_lowercase().contains(&mk.to_ascii_lowercase()) => {
+                parts.push(md.clone());
+            }
+            (Some(mk), Some(md)) => parts.push(format!("{mk} {md}")),
+            (None, Some(md)) => parts.push(md.clone()),
+            (Some(mk), None) => parts.push(mk.clone()),
+            (None, None) => {}
+        }
+        if let Some(ref dt) = self.date_time {
+            parts.push(dt.clone());
+        }
+        if self.has_gps {
+            parts.push("GPS present".to_owned());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+/// Extracts bounded read-only camera EXIF metadata (`Make`, `Model`, `DateTime`, `has_gps`).
+pub fn detect_jpeg_exif_summary(bytes: &[u8]) -> Option<ExifSummary> {
+    let mut summary = None;
+    let _ = walk_jpeg_segments(bytes, |marker, _s, _e, payload| {
+        if marker == 0xDA || marker == 0xD9 {
+            return Ok(false);
+        }
+        if marker == 0xE1
+            && let Some(exif) = parse_exif_summary_tiff(payload)
+        {
+            summary = Some(exif);
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    summary
+}
+
+fn parse_exif_summary_tiff(exif_payload: &[u8]) -> Option<ExifSummary> {
+    let tiff = exif_payload.strip_prefix(b"Exif\0\0")?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let read_ascii = |count: usize, val_off_field: usize| -> Option<String> {
+        if count == 0 || count > 128 {
+            return None;
+        }
+        let slice = if count <= 4 {
+            tiff.get(val_off_field..val_off_field + count)?
+        } else {
+            let off = read_u32(val_off_field)? as usize;
+            tiff.get(off..off.checked_add(count)?)?
+        };
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+        if s.is_empty() { None } else { Some(s) }
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd_off = read_u32(4)? as usize;
+    let count = read_u16(ifd_off)? as usize;
+    let mut out = ExifSummary::default();
+    for i in 0..count.min(256) {
+        let entry = ifd_off.checked_add(2 + i * 12)?;
+        let tag = read_u16(entry)?;
+        let ty = read_u16(entry + 2)?;
+        let cnt = read_u32(entry + 4)? as usize;
+        match tag {
+            0x010F if ty == 2 => out.make = read_ascii(cnt, entry + 8),
+            0x0110 if ty == 2 => out.model = read_ascii(cnt, entry + 8),
+            0x0132 if ty == 2 => out.date_time = read_ascii(cnt, entry + 8),
+            0x8825 => out.has_gps = true,
+            _ => {}
+        }
+    }
+    if out.format_compact().is_some() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Scans a JPEG header for an `APP1` EXIF Orientation tag (`0x0112`).
+/// Strictly bounded and fail-closed on malformed marker streams.
+pub fn detect_jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    let mut found = None;
+    let _ = walk_jpeg_segments(bytes, |marker, _start, _end, payload| {
+        if marker == 0xDA || marker == 0xD9 {
+            return Ok(false);
+        }
+        if marker == 0xE1
+            && let Some(orient) = extract_exif_orientation(payload)
+        {
+            found = Some(orient);
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    found
+}
 fn build_minimal_orientation_app1(orientation: u16) -> [u8; 34] {
     let mut seg = [0u8; 34];
     // FF E1 + length (32 = 0x0020)
@@ -277,58 +465,27 @@ fn strip_jpeg(
     bytes: &[u8],
     mode: ImageMetaStripMode,
 ) -> Result<ImageMetaStripOutput, &'static str> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err("Invalid JPEG header");
-    }
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
-    let mut pos = 2usize;
     let mut removed = 0usize;
     let mut saw_sos = false;
 
-    while pos < bytes.len() {
-        if bytes[pos] != 0xFF {
-            return Err("Malformed JPEG marker stream");
-        }
-        let marker_start = pos;
-        while pos < bytes.len() && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            return Err("Truncated JPEG marker");
-        }
-        let marker = bytes[pos];
-        pos += 1;
-
+    walk_jpeg_segments(bytes, |marker, marker_start, seg_end, payload| {
         // Entropy-coded scan starts at SOS: copy verbatim to EOF.
         if marker == 0xDA {
             out.extend_from_slice(&bytes[marker_start..]);
             saw_sos = true;
-            break;
+            return Ok(false);
         }
         if marker == 0xD9 {
-            out.extend_from_slice(&bytes[marker_start..pos]);
-            break;
+            out.extend_from_slice(&bytes[marker_start..seg_end]);
+            return Ok(false);
         }
         // Standalone markers without payload length.
         if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-            out.extend_from_slice(&bytes[marker_start..pos]);
-            continue;
+            out.extend_from_slice(&bytes[marker_start..seg_end]);
+            return Ok(true);
         }
-
-        let len_end = pos.checked_add(2).ok_or("Truncated JPEG segment length")?;
-        if len_end > bytes.len() {
-            return Err("Truncated JPEG segment length");
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 {
-            return Err("Invalid JPEG segment length");
-        }
-        let seg_end = pos.checked_add(seg_len).ok_or("JPEG segment overflow")?;
-        if seg_end > bytes.len() {
-            return Err("Truncated JPEG segment payload");
-        }
-        let payload = &bytes[len_end..seg_end];
 
         match (mode, marker) {
             (ImageMetaStripMode::AllMetadata, 0xE1) => {
@@ -373,8 +530,8 @@ fn strip_jpeg(
                 out.extend_from_slice(&bytes[marker_start..seg_end]);
             }
         }
-        pos = seg_end;
-    }
+        Ok(true)
+    })?;
 
     if !saw_sos && !bytes.ends_with(&[0xFF, 0xD9]) {
         return Err("Invalid JPEG structure (missing scan data or EOI)");
@@ -653,5 +810,18 @@ mod tests {
             strip_image_metadata(b"RIFF\xFF\x00\x00\x00WEBP", ImageMetaStripMode::AllMetadata)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn detect_jpeg_exif_orientation_reads_valid_tag_and_fails_closed() {
+        let rot6 = sample_jpeg_with_orientation(6);
+        assert_eq!(detect_jpeg_exif_orientation(&rot6), Some(6));
+        let rot3 = sample_jpeg_with_orientation(3);
+        assert_eq!(detect_jpeg_exif_orientation(&rot3), Some(3));
+        assert_eq!(
+            detect_jpeg_exif_orientation(b"\xFF\xD8\xFF\xE1\xFF\xFF"),
+            None
+        );
+        assert_eq!(detect_jpeg_exif_orientation(b"not a jpeg"), None);
     }
 }

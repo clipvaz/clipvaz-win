@@ -55,7 +55,7 @@ impl Default for TrayMenuModel {
             locale: "en".to_owned(),
             capture_enabled: true,
             paused_remaining_mins: None,
-            hotkey_label: "Alt+V".to_owned(),
+            hotkey_label: clipvaz_protocol::HotkeyPreset::default().label().to_owned(),
             hotkey_conflict: false,
             ignore_next_copy: false,
             privacy_blur: false,
@@ -66,14 +66,9 @@ impl Default for TrayMenuModel {
 
 /// Converts a persisted hotkey preset slug into a short display label.
 pub fn hotkey_preset_label(preset: &str) -> String {
-    match preset {
-        "ctrl_shift_v" => "Ctrl+Shift+V",
-        "ctrl_alt_v" => "Ctrl+Alt+V",
-        "win_shift_v" => "Win+Shift+V",
-        "win_v" => "Win+V",
-        _ => "Alt+V",
-    }
-    .to_owned()
+    clipvaz_protocol::HotkeyPreset::from_slug_or_default(preset)
+        .label()
+        .to_owned()
 }
 
 /// Builds a fresh `TrayMenuModel` from a live daemon client without reading any clip payloads.
@@ -257,6 +252,65 @@ pub fn signal_tray_ack(instance_key: &str) {
     }
 }
 
+/// Outcome returned by `execute_tray_action` so warm (`popup.rs`) and cold
+/// (`run_tray_menu_standalone`) adapters share one command dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayActionOutcome {
+    None,
+    OpenPopup,
+    OpenSettings { fix_shortcut: bool },
+    ShowPasteStatus,
+    TogglePrivacyBlur,
+    DaemonStateChanged,
+    Quit,
+}
+
+fn mutate_daemon<F>(client: Option<&mut DaemonClient>, f: F) -> TrayActionOutcome
+where
+    F: FnOnce(&mut DaemonClient) -> Result<u64, crate::ipc_client::ClientError>,
+{
+    if let Some(c) = client {
+        let _ = f(c);
+    }
+    TrayActionOutcome::DaemonStateChanged
+}
+
+/// Executes a selected tray menu command against the optional daemon client and returns
+/// the follow-up window action for the warm or cold adapter to apply.
+pub fn execute_tray_action(
+    cmd: usize,
+    model: &TrayMenuModel,
+    client: Option<&mut DaemonClient>,
+) -> TrayActionOutcome {
+    match cmd {
+        TRAY_CMD_OPEN => TrayActionOutcome::OpenPopup,
+        TRAY_CMD_SETTINGS => TrayActionOutcome::OpenSettings {
+            fix_shortcut: false,
+        },
+        TRAY_CMD_FIX_SHORTCUT => TrayActionOutcome::OpenSettings { fix_shortcut: true },
+        TRAY_CMD_LAST_PASTE => TrayActionOutcome::ShowPasteStatus,
+        TRAY_CMD_PAUSE_5M => mutate_daemon(client, |c| c.pause_capture(5 * 60)),
+        TRAY_CMD_PAUSE_15M => mutate_daemon(client, |c| c.pause_capture(15 * 60)),
+        TRAY_CMD_PAUSE_1H => mutate_daemon(client, |c| c.pause_capture(60 * 60)),
+        TRAY_CMD_RESUME => mutate_daemon(client, |c| c.pause_capture(0)),
+        TRAY_CMD_ENABLE_CAPTURE => mutate_daemon(client, |c| c.set_capture(true)),
+        TRAY_CMD_IGNORE_NEXT => {
+            if let Some(c) = client {
+                let _ = c.set_ignore_next_copy(!model.ignore_next_copy);
+            }
+            TrayActionOutcome::None
+        }
+        TRAY_CMD_PRIVACY_BLUR => TrayActionOutcome::TogglePrivacyBlur,
+        TRAY_CMD_QUIT => {
+            if let Some(c) = client {
+                let _ = c.quit_daemon();
+            }
+            TrayActionOutcome::Quit
+        }
+        _ => TrayActionOutcome::None,
+    }
+}
+
 /// Displays the Fluent 2 tray menu in a cold-start standalone invocation (`--tray-menu <x> <y>`).
 pub fn run_tray_menu_standalone(instance_key: &str, x: i32, y: i32) -> Result<(), String> {
     unsafe {
@@ -312,48 +366,21 @@ pub fn run_tray_menu_standalone(instance_key: &str, x: i32, y: i32) -> Result<()
         unsafe { DestroyWindow(owner) };
     }
 
-    match chosen {
-        TRAY_CMD_OPEN => spawn_self(instance_key, &["--popup"]),
-        TRAY_CMD_SETTINGS => spawn_self(instance_key, &["--open-settings"]),
-        TRAY_CMD_FIX_SHORTCUT => spawn_self(instance_key, &["--fix-shortcut"]),
-        TRAY_CMD_LAST_PASTE => spawn_self(instance_key, &["--show-paste-status"]),
-        TRAY_CMD_PAUSE_5M => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.pause_capture(5 * 60);
-            }
+    match execute_tray_action(chosen, &model, client_opt.as_mut()) {
+        TrayActionOutcome::OpenPopup => spawn_self(instance_key, &["--popup"]),
+        TrayActionOutcome::OpenSettings {
+            fix_shortcut: false,
+        } => spawn_self(instance_key, &["--open-settings"]),
+        TrayActionOutcome::OpenSettings { fix_shortcut: true } => {
+            spawn_self(instance_key, &["--fix-shortcut"])
         }
-        TRAY_CMD_PAUSE_15M => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.pause_capture(15 * 60);
-            }
-        }
-        TRAY_CMD_PAUSE_1H => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.pause_capture(60 * 60);
-            }
-        }
-        TRAY_CMD_RESUME => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.pause_capture(0);
-            }
-        }
-        TRAY_CMD_ENABLE_CAPTURE => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.set_capture(true);
-            }
-        }
-        TRAY_CMD_IGNORE_NEXT => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.set_ignore_next_copy(!model.ignore_next_copy);
-            }
-        }
-        TRAY_CMD_PRIVACY_BLUR => spawn_self(instance_key, &["--privacy-blur"]),
-        TRAY_CMD_QUIT => {
-            if let Some(ref mut c) = client_opt {
-                let _ = c.quit_daemon();
-            }
-        }
-        _ => {}
+        TrayActionOutcome::ShowPasteStatus => spawn_self(instance_key, &["--show-paste-status"]),
+        // Cold standalone runs only when no UI window exists (initial privacy_blur is false),
+        // so spawning `--privacy-blur` matches toggling false -> true on the warm path.
+        TrayActionOutcome::TogglePrivacyBlur => spawn_self(instance_key, &["--privacy-blur"]),
+        TrayActionOutcome::DaemonStateChanged
+        | TrayActionOutcome::Quit
+        | TrayActionOutcome::None => {}
     }
     Ok(())
 }
@@ -365,9 +392,7 @@ fn spawn_self(instance_key: &str, args: &[&str]) {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
-    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
-        cmd.arg("--instance").arg(instance_key);
-    }
+    cmd.args(clipvaz_protocol::instance_cli_args(instance_key));
     cmd.args(args);
     let _ = cmd
         .stdin(std::process::Stdio::null())
@@ -455,6 +480,45 @@ mod tests {
         assert!(d_ids.contains(&TRAY_CMD_ENABLE_CAPTURE));
         assert!(d_ids.contains(&TRAY_CMD_LAST_PASTE));
         assert!(d_labels.iter().any(|l| l.contains("nonaktif")));
+
+        // Shared warm/cold command executor parity + protocol hotkey labels.
+        assert_eq!(TrayMenuModel::default().hotkey_label, "Win+V");
+        assert_eq!(hotkey_preset_label("alt_v"), "Alt+V");
+        assert_eq!(hotkey_preset_label("unknown"), "Win+V");
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_OPEN, &disabled, None),
+            TrayActionOutcome::OpenPopup
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_SETTINGS, &disabled, None),
+            TrayActionOutcome::OpenSettings {
+                fix_shortcut: false
+            }
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_FIX_SHORTCUT, &disabled, None),
+            TrayActionOutcome::OpenSettings { fix_shortcut: true }
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_LAST_PASTE, &disabled, None),
+            TrayActionOutcome::ShowPasteStatus
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_PRIVACY_BLUR, &disabled, None),
+            TrayActionOutcome::TogglePrivacyBlur
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_PAUSE_15M, &disabled, None),
+            TrayActionOutcome::DaemonStateChanged
+        );
+        assert_eq!(
+            execute_tray_action(TRAY_CMD_QUIT, &disabled, None),
+            TrayActionOutcome::Quit
+        );
+        assert_eq!(
+            execute_tray_action(999, &disabled, None),
+            TrayActionOutcome::None
+        );
         assert!(d_labels.iter().any(|l| l.contains("Bentrok pintasan")));
         // Status header uses id=0 so fluent_menu treats it as non-selectable info row.
         assert!(matches!(

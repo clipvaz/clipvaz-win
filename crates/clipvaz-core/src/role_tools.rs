@@ -368,7 +368,7 @@ pub fn nearest_tailwind_color(rgb: u32) -> &'static str {
     best_name
 }
 
-use crate::color::{hsl_to_rgb_bytes, parse_hex_rgb, rgb_to_hsl_tuple};
+use crate::color::{parse_hex_rgb, rgb_to_hsl_tuple};
 
 fn is_editor_svg_attr(attr_name: &str) -> bool {
     let lower = attr_name.to_ascii_lowercase();
@@ -893,156 +893,6 @@ fn is_email_like(s: &str) -> bool {
         && !s.contains(' ')
 }
 
-pub use crate::color::hsl_to_rgb_u32;
-
-/// Parses any common CSS/design color format (`#RGB`, `#RRGGBB`, `#RRGGBBAA`,
-/// `rgb()`, `rgba()`, `hsl()`, `hsla()`, `oklch()`, or CSS declarations like `color: #2563EB;`)
-/// into `0xRRGGBB`.
-pub fn parse_any_color_rgb(raw: &str) -> Option<u32> {
-    let mut s = raw.trim().trim_end_matches(';').trim();
-    if s.is_empty() || s.len() > 120 || s.contains('\n') {
-        return None;
-    }
-    // Support CSS property declarations like `color: #2563EB` or `--accent: rgb(37, 99, 235)`
-    if let Some((prop, val)) = s.split_once(':')
-        && !prop.contains(' ')
-        && !prop.starts_with("http")
-        && !val.trim().is_empty()
-    {
-        s = val.trim().trim_end_matches(';').trim();
-    }
-    // Support `#HEX` followed by a short label like `#2563EB Primary Accent`
-    if s.starts_with('#')
-        && let Some((first, _)) = s.split_once(char::is_whitespace)
-    {
-        s = first;
-    }
-    if s.len() > 64 {
-        return None;
-    }
-    if let Some(hex) = s.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return match hex.len() {
-            3 => {
-                let r = u32::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u32::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u32::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some((r << 16) | (g << 8) | b)
-            }
-            6 | 8 => {
-                let r = u32::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u32::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u32::from_str_radix(&hex[4..6], 16).ok()?;
-                Some((r << 16) | (g << 8) | b)
-            }
-            _ => None,
-        };
-    }
-
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower
-        .strip_prefix("rgb(")
-        .or_else(|| lower.strip_prefix("rgba("))
-        .and_then(|x| x.strip_suffix(')'))
-    {
-        let main = inner.split('/').next().unwrap_or(inner);
-        let parts: Vec<&str> = main
-            .split([',', ' ', '\t'])
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() >= 3 {
-            let parse_ch = |p: &str| -> Option<u8> {
-                if let Some(pct) = p.strip_suffix('%') {
-                    let v: f64 = pct.parse().ok()?;
-                    Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
-                } else {
-                    let v: f64 = p.parse().ok()?;
-                    Some(v.clamp(0.0, 255.0).round() as u8)
-                }
-            };
-            let r = parse_ch(parts[0])?;
-            let g = parse_ch(parts[1])?;
-            let b = parse_ch(parts[2])?;
-            return Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
-        }
-    }
-
-    if let Some(inner) = lower
-        .strip_prefix("hsl(")
-        .or_else(|| lower.strip_prefix("hsla("))
-        .and_then(|x| x.strip_suffix(')'))
-    {
-        let main = inner.split('/').next().unwrap_or(inner);
-        let parts: Vec<&str> = main
-            .split([',', ' ', '\t'])
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() >= 3 {
-            let h_raw = parts[0].trim_end_matches("deg").trim_end_matches('°');
-            let h: f64 = h_raw.parse().ok()?;
-            let sat: f64 = parts[1].strip_suffix('%')?.parse().ok()?;
-            let lit: f64 = parts[2].strip_suffix('%')?.parse().ok()?;
-            let (r, g, b) = hsl_to_rgb_bytes(h, sat / 100.0, lit / 100.0);
-            return Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
-        }
-    }
-
-    if let Some(inner) = lower
-        .strip_prefix("oklch(")
-        .and_then(|x| x.strip_suffix(')'))
-    {
-        let main = inner.split('/').next().unwrap_or(inner);
-        let parts: Vec<&str> = main
-            .split([',', ' ', '\t'])
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() >= 3 {
-            let l_val: f64 = if let Some(pct) = parts[0].strip_suffix('%') {
-                pct.parse::<f64>().ok()? / 100.0
-            } else {
-                parts[0].parse().ok()?
-            };
-            let c_val: f64 = parts[1].parse().ok()?;
-            let h_deg: f64 = parts[2]
-                .trim_end_matches("deg")
-                .trim_end_matches('°')
-                .parse()
-                .ok()?;
-            let (r, g, b) = oklch_to_rgb_bytes(l_val, c_val, h_deg);
-            return Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
-        }
-    }
-
-    None
-}
-
-fn oklch_to_rgb_bytes(l: f64, c: f64, h_deg: f64) -> (u8, u8, u8) {
-    let h_rad = h_deg.to_radians();
-    let a = c * h_rad.cos();
-    let b = c * h_rad.sin();
-    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
-    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
-    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
-    let l3 = l_ * l_ * l_;
-    let m3 = m_ * m_ * m_;
-    let s3 = s_ * s_ * s_;
-    let lr = 4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3;
-    let lg = -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3;
-    let lb = -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3;
-    let to_srgb = |u: f64| -> u8 {
-        let clamped = u.clamp(0.0, 1.0);
-        let s = if clamped <= 0.003_130_8 {
-            12.92 * clamped
-        } else {
-            1.055 * clamped.powf(1.0 / 2.4) - 0.055
-        };
-        (s.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    (to_srgb(lr), to_srgb(lg), to_srgb(lb))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,17 +936,6 @@ mod tests {
         assert_ne!(shades[0], shades[4]);
         assert_eq!(nearest_tailwind_color(0x10B981), "emerald-500");
         assert_eq!(nearest_tailwind_color(0x3B82F6), "blue-500");
-        assert_eq!(parse_any_color_rgb("#2563EB"), Some(0x2563EB));
-        assert_eq!(parse_any_color_rgb("rgb(37, 99, 235)"), Some(0x2563EB));
-        assert!(parse_any_color_rgb("hsl(221, 83%, 53%)").is_some());
-        assert!(parse_any_color_rgb("oklch(0.55 0.22 263)").is_some());
-        assert_eq!(parse_any_color_rgb("color: #2563EB;"), Some(0x2563EB));
-        assert_eq!(
-            parse_any_color_rgb("--primary: rgb(37, 99, 235);"),
-            Some(0x2563EB)
-        );
-        assert_eq!(parse_any_color_rgb("#2563EB Primary"), Some(0x2563EB));
-        assert_eq!(parse_any_color_rgb("not a color"), None);
 
         let svg = r##"<?xml version="1.0"?><!-- figma --><svg xmlns:inkscape="http://www.inkscape.org" viewBox="0.00 0.00 24.500 24.0"><title>Icon</title><path inkscape:label="layer1" data-name="bg" d="M0.00 0.00h24.50v24.00H0z" fill="#fff"/></svg>"##;
         let opt = optimize_svg(svg).unwrap();

@@ -119,6 +119,109 @@ pub fn build_dropfiles_wide(paths: &[&str]) -> Result<Vec<u8>, DropFilesError> {
 /// Maximum UTF-8 bytes read for inline text/code file previews (8 KiB).
 pub const MAX_FILE_SNIPPET_BYTES: usize = 8 * 1024;
 
+/// Decoded bounded text file preview with explicit truncation flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTextSnippet {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Decodes a bounded file prefix as UTF-8, UTF-16 LE, or UTF-16 BE.
+/// Uses BOM detection and an adjacent-null binary heuristic so Windows UTF-16 logs/scripts
+/// preview cleanly while binary files are still rejected. Trims any incomplete trailing UTF-8
+/// sequence when truncated at the byte ceiling.
+pub fn decode_bounded_text_preview(bytes: &[u8], file_len: u64) -> Option<DecodedTextSnippet> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let truncated = file_len > bytes.len() as u64;
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16_bytes(rest, false, truncated)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16_bytes(rest, true, truncated)?
+    } else {
+        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if looks_like_binary(body) {
+            return None;
+        }
+        let clean = if truncated {
+            trim_incomplete_utf8_tail(body)
+        } else {
+            body
+        };
+        String::from_utf8_lossy(clean).into_owned()
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(DecodedTextSnippet { text, truncated })
+}
+
+fn decode_utf16_bytes(bytes: &[u8], big_endian: bool, truncated: bool) -> Option<String> {
+    let even_len = bytes.len() & !1;
+    if even_len == 0 {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes[..even_len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
+        })
+        .collect();
+    // Drop a lone trailing high surrogate split across the bounded read ceiling.
+    if truncated
+        && let Some(&last) = units.last()
+        && (0xD800..=0xDBFF).contains(&last)
+    {
+        units.pop();
+    }
+    if units.is_empty() || units.contains(&0) {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn looks_like_binary(bytes: &[u8]) -> bool {
+    // Adjacent zero bytes reliably indicate binary payloads (unlike UTF-16 interleaved zeros).
+    if bytes.windows(2).any(|w| w == [0, 0]) {
+        return true;
+    }
+    let mut nul_count = 0usize;
+    let mut ctrl_count = 0usize;
+    for &b in bytes {
+        if b == 0 {
+            nul_count += 1;
+        } else if b < 0x09 || (0x0E..0x20).contains(&b) {
+            ctrl_count += 1;
+        }
+    }
+    // Isolated single NULs without UTF-16 BOM are treated as binary if frequent or paired with control junk.
+    nul_count * 4 > bytes.len()
+        || (nul_count > 0 && ctrl_count > 0)
+        || ctrl_count * 20 > bytes.len()
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(err) => {
+            let valid = err.valid_up_to();
+            // Only trim an incomplete multi-byte sequence sitting right at the end (<= 3 bytes).
+            if bytes.len().saturating_sub(valid) <= 3 && err.error_len().is_none() {
+                &bytes[..valid]
+            } else {
+                bytes
+            }
+        }
+    }
+}
+
 /// Semantic preview category for an Explorer file path (`CF_HDROP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilePreviewCategory {
@@ -165,6 +268,9 @@ pub fn classify_file_badge(path: &str) -> &'static str {
         "xml" => "XML File",
         "csv" => "CSV File",
         "tsv" => "TSV File",
+        "psv" => "PSV File",
+        "url" => "URL Shortcut",
+        "cer" | "crt" | "der" | "csr" => "Certificate",
         "svg" => "SVG File",
         "pdf" => "PDF File",
         "doc" | "docx" | "odt" | "rtf" => "Word File",
@@ -177,9 +283,11 @@ pub fn classify_file_badge(path: &str) -> &'static str {
         }
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => "Audio File",
         "mp4" | "mkv" | "mov" | "avi" | "webm" => "Video File",
-        "ttf" | "otf" => "Font File",
+        "ttf" | "otf" | "ttc" => "Font File",
         "stl" | "obj" | "glb" | "gltf" | "fbx" => "3D Model",
-        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => "Archive File",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "cbz" | "jar" | "nupkg" | "whl"
+        | "egg" | "pyz" | "vsix" | "xpi" | "apk" => "Archive File",
+        "pdn" | "kra" | "xmind" | "sketch" | "fig" | "xd" => "Design File",
         "epub" => "EPUB Book",
         "ipynb" => "Jupyter Notebook",
         "db" | "sqlite" | "sqlite3" => "SQLite DB",
@@ -187,6 +295,7 @@ pub fn classify_file_badge(path: &str) -> &'static str {
         | "cc" | "h" | "hpp" | "cs" | "css" | "scss" | "sql" | "sh" | "ps1" | "bat" | "cmd" => {
             "Code File"
         }
+        "reg" => "Registry File",
         "txt" | "log" | "ini" | "cfg" | "conf" => "Text File",
         "exe" | "msi" | "dll" => "App File",
         _ => "File",
@@ -204,10 +313,19 @@ pub fn is_animated_image_path(path: &str) -> bool {
 /// (`.env`, `.pem`, `.key`, `id_rsa`, etc.) before reading.
 pub fn classify_file_path(path: &str) -> FilePreviewCategory {
     let primary = path.split(" (+").next().unwrap_or(path).trim();
+    // Block NTFS Alternate Data Streams (`file.pem:$DATA`, `file.env::stream`).
+    let after_drive = primary.get(2..).filter(|_| {
+        let b = primary.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    });
+    if after_drive.unwrap_or(primary).contains(':') {
+        return FilePreviewCategory::SensitiveBlocked;
+    }
     let basename = primary
         .rsplit(['\\', '/'])
         .find(|seg| !seg.is_empty())
         .unwrap_or(primary)
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
 
     if basename == ".env"
@@ -229,16 +347,18 @@ pub fn classify_file_path(path: &str) -> FilePreviewCategory {
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "ico" | "tif" | "tiff" | "webp" | "heic"
         | "avif" => FilePreviewCategory::Image,
         "txt" | "md" | "markdown" | "json" | "ipynb" | "toml" | "yaml" | "yml" | "csv" | "tsv"
-        | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c"
-        | "cpp" | "cc" | "h" | "hpp" | "cs" | "html" | "htm" | "css" | "scss" | "xml" | "sql"
-        | "log" | "ini" | "cfg" | "conf" | "sh" | "ps1" | "bat" | "cmd" | "svg" => {
+        | "psv" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java"
+        | "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "html" | "htm" | "css" | "scss" | "xml"
+        | "sql" | "log" | "ini" | "cfg" | "conf" | "reg" | "sh" | "ps1" | "bat" | "cmd" | "svg" => {
             FilePreviewCategory::TextCode
         }
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "rtf" | "psd" => {
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "rtf" | "psd"
+        | "pdn" | "kra" | "xmind" | "sketch" | "fig" | "xd" | "cer" | "crt" | "der" | "csr" => {
             FilePreviewCategory::Document
         }
-        "zip" | "epub" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => FilePreviewCategory::Archive,
-        "ttf" | "otf" => FilePreviewCategory::Font,
+        "zip" | "epub" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "cbz" | "jar" | "nupkg"
+        | "whl" | "egg" | "pyz" | "vsix" | "xpi" | "apk" => FilePreviewCategory::Archive,
+        "ttf" | "otf" | "ttc" => FilePreviewCategory::Font,
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => FilePreviewCategory::Audio,
         "mp4" | "mkv" | "mov" | "avi" | "webm" => FilePreviewCategory::Video,
         "stl" | "obj" | "glb" | "gltf" | "fbx" => FilePreviewCategory::Model3D,
@@ -369,6 +489,11 @@ mod tests {
         assert_eq!(classify_file_badge(r"C:\docs\spec.pdf"), "PDF File");
         assert_eq!(classify_file_badge(r"C:\models\ship.glb"), "3D Model");
         assert_eq!(classify_file_badge(r"C:\fonts\Inter.ttf"), "Font File");
+        assert_eq!(classify_file_badge(r"C:\fonts\Noto.ttc"), "Font File");
+        assert_eq!(
+            classify_file_path(r"C:\fonts\Noto.ttc"),
+            FilePreviewCategory::Font
+        );
         assert_eq!(
             classify_file_path(r"C:\app\.env"),
             FilePreviewCategory::SensitiveBlocked
@@ -407,6 +532,55 @@ mod tests {
         assert_eq!(
             classify_file_path("archive.zip (+4 more)"),
             FilePreviewCategory::Archive
+        );
+    }
+
+    #[test]
+    fn decode_bounded_text_preview_supports_utf16_bom_and_trims_utf8_tail() {
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in "Halo Windows\r\nBaris 2".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let dec = decode_bounded_text_preview(&utf16_le, utf16_le.len() as u64).expect("utf16 le");
+        assert!(dec.text.contains("Halo Windows"));
+        assert!(!dec.truncated);
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in "Hello BE".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let dec_be =
+            decode_bounded_text_preview(&utf16_be, utf16_be.len() as u64).expect("utf16 be");
+        assert_eq!(dec_be.text, "Hello BE");
+
+        // Binary payload with adjacent NULs is rejected.
+        assert!(decode_bounded_text_preview(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16).is_none());
+
+        // Truncated 4-byte emoji at the end must not leave U+FFFD.
+        let sample = "ok 😀";
+        let cut = &sample.as_bytes()[..sample.len() - 1];
+        let dec_utf8 = decode_bounded_text_preview(cut, 100).expect("trimmed utf8");
+        assert_eq!(dec_utf8.text, "ok ");
+        assert!(dec_utf8.truncated);
+    }
+
+    #[test]
+    fn classify_file_path_blocks_ads_and_trailing_dots() {
+        assert_eq!(
+            classify_file_path(r"C:\app\private.pem:$DATA"),
+            FilePreviewCategory::SensitiveBlocked
+        );
+        assert_eq!(
+            classify_file_path(r"C:\app\.env::$DATA"),
+            FilePreviewCategory::SensitiveBlocked
+        );
+        assert_eq!(
+            classify_file_path(r"C:\app\private.pem."),
+            FilePreviewCategory::SensitiveBlocked
+        );
+        assert_eq!(
+            classify_file_path(r"C:\docs\report.pdf"),
+            FilePreviewCategory::Document
         );
     }
 }

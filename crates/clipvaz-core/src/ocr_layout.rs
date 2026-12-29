@@ -131,11 +131,7 @@ impl OcrLine {
     }
 
     pub fn text(&self) -> String {
-        self.words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+        join_ocr_words(&self.words)
     }
 }
 
@@ -283,6 +279,189 @@ pub fn extract_all_text(doc: &OcrDocument) -> String {
         prev_bottom = Some(line.rect.bottom());
     }
     out
+}
+
+/// Returns `true` when `c` is a CJK, Hiragana, Katakana, Hangul, or full-width CJK punctuation char.
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F // CJK Symbols and Punctuation
+            | 0x3040..=0x30FF // Hiragana + Katakana
+            | 0x3400..=0x4DBF // CJK Ext A
+            | 0x4E00..=0x9FFF // CJK Unified
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility
+            | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
+    )
+}
+
+fn push_ocr_chunk(out: &mut String, chunk: &str) {
+    let t = chunk.trim();
+    if t.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        let prev_cjk = out.chars().last().is_some_and(is_cjk_char);
+        let next_cjk = t.chars().next().is_some_and(is_cjk_char);
+        if !(prev_cjk && next_cjk) {
+            out.push(' ');
+        }
+    }
+    out.push_str(t);
+}
+
+/// Joins OCR words using spaces for Latin/alphabetic text or no separator between CJK glyphs.
+pub fn join_ocr_words(words: &[OcrWord]) -> String {
+    let mut out = String::new();
+    for word in words {
+        push_ocr_chunk(&mut out, &word.text);
+    }
+    out
+}
+
+/// Collapses all OCR lines into a single clean line with normalized whitespace (CJK-aware).
+pub fn extract_single_line_text(doc: &OcrDocument) -> String {
+    let mut out = String::new();
+    for line in &doc.lines {
+        let joined = join_ocr_words(&line.words);
+        push_ocr_chunk(&mut out, &joined);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Reconstructs tabular OCR output as TSV (`\t` columns, `\n` rows) by clustering
+/// inset word/cell bounds into horizontal rows and vertical columns (PowerOCR pattern).
+pub fn extract_table_tsv(doc: &OcrDocument) -> String {
+    // Group adjacent words within the same OCR line (small horizontal gap <= 0.65 * line height)
+    // into cohesive cell boxes so headers like "Unit Price" stay in one column.
+    let mut cells: Vec<OcrWord> = Vec::new();
+    for line in &doc.lines {
+        let max_gap = (line.rect.h * 0.65).max(0.004);
+        let mut sorted: Vec<&OcrWord> = line
+            .words
+            .iter()
+            .filter(|w| !w.text.trim().is_empty())
+            .collect();
+        sorted.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        let mut cur: Option<OcrWord> = None;
+        for w in sorted {
+            if let Some(ref mut prev) = cur
+                && (w.rect.x - prev.rect.right()) <= max_gap
+            {
+                push_ocr_chunk(&mut prev.text, &w.text);
+                prev.rect = prev.rect.union(w.rect);
+            } else {
+                if let Some(done) = cur.take() {
+                    cells.push(done);
+                }
+                cur = Some(w.clone());
+            }
+        }
+        if let Some(done) = cur {
+            cells.push(done);
+        }
+    }
+    if cells.is_empty() {
+        return String::new();
+    }
+
+    let min_dim_x = if doc.image_width > 0 {
+        10.0 / doc.image_width as f32
+    } else {
+        0.01
+    };
+    let inset_x = if doc.image_width > 0 {
+        3.0 / doc.image_width as f32
+    } else {
+        0.002
+    };
+    let min_dim_y = if doc.image_height > 0 {
+        10.0 / doc.image_height as f32
+    } else {
+        0.01
+    };
+    let inset_y = if doc.image_height > 0 {
+        3.0 / doc.image_height as f32
+    } else {
+        0.002
+    };
+
+    let inset_interval = |start: f32, size: f32, min_d: f32, ins: f32| -> (f32, f32) {
+        if size > min_d {
+            (start + ins, (start + size - ins).max(start + ins))
+        } else {
+            (start, start + size)
+        }
+    };
+
+    let merge_intervals = |mut spans: Vec<(f32, f32)>| -> Vec<(f32, f32)> {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32)> = Vec::new();
+        for (s, e) in spans {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        merged
+    };
+
+    let row_bands = merge_intervals(
+        cells
+            .iter()
+            .map(|c| inset_interval(c.rect.y, c.rect.h, min_dim_y, inset_y))
+            .collect(),
+    );
+    let col_bands = merge_intervals(
+        cells
+            .iter()
+            .map(|c| inset_interval(c.rect.x, c.rect.w, min_dim_x, inset_x))
+            .collect(),
+    );
+
+    let best_band = |bands: &[(f32, f32)], s: f32, e: f32| -> usize {
+        let mut best_i = 0usize;
+        let mut best_ov = -1.0f32;
+        for (i, &(bs, be)) in bands.iter().enumerate() {
+            let ov = (e.min(be) - s.max(bs)).max(0.0);
+            if ov > best_ov {
+                best_ov = ov;
+                best_i = i;
+            }
+        }
+        best_i
+    };
+
+    let mut grid: Vec<Vec<Vec<&OcrWord>>> =
+        vec![vec![Vec::new(); col_bands.len()]; row_bands.len()];
+    for cell in &cells {
+        let r = best_band(&row_bands, cell.rect.y, cell.rect.bottom());
+        let c = best_band(&col_bands, cell.rect.x, cell.rect.right());
+        grid[r][c].push(cell);
+    }
+
+    let mut lines_out = Vec::new();
+    for mut row in grid {
+        while row.last().is_some_and(Vec::is_empty) {
+            row.pop();
+        }
+        if row.is_empty() {
+            continue;
+        }
+        let cols: Vec<String> = row
+            .into_iter()
+            .map(|mut bucket| {
+                bucket.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+                let owned: Vec<OcrWord> = bucket.into_iter().cloned().collect();
+                join_ocr_words(&owned)
+            })
+            .collect();
+        lines_out.push(cols.join("\t"));
+    }
+    lines_out.join("\n")
 }
 
 /// Preprocesses a top-down 32-bit BGRA image to significantly improve `Windows.Media.Ocr`
@@ -453,5 +632,71 @@ mod tests {
         let (out2, w2, h2) = preprocess_bgra_for_ocr(&bright, 1200, 1000);
         assert_eq!((w2, h2), (1200, 1000));
         assert_eq!(out2[0], 240);
+    }
+
+    #[test]
+    fn ocr_table_tsv_single_line_and_cjk_join() {
+        let mk = |text: &str, x: f32, y: f32, w: f32, h: f32| OcrWord {
+            text: text.to_owned(),
+            rect: NormRect::from_px(x, y, w, h, 400, 200),
+        };
+        let doc = OcrDocument {
+            lines: vec![
+                OcrLine::from_words(vec![
+                    mk("Item", 10.0, 10.0, 60.0, 20.0),
+                    mk("Price", 200.0, 10.0, 60.0, 20.0),
+                ])
+                .unwrap(),
+                OcrLine::from_words(vec![
+                    mk("Apple", 10.0, 50.0, 60.0, 20.0),
+                    mk("120", 200.0, 50.0, 50.0, 20.0),
+                ])
+                .unwrap(),
+                OcrLine::from_words(vec![mk("Total", 10.0, 90.0, 60.0, 20.0)]).unwrap(),
+            ],
+            engine_used: OcrEngineMode::Fast,
+            fallback_used: false,
+            image_width: 400,
+            image_height: 200,
+        };
+        assert_eq!(extract_table_tsv(&doc), "Item\tPrice\nApple\t120\nTotal");
+        assert_eq!(extract_single_line_text(&doc), "Item Price Apple 120 Total");
+        let cjk = vec![
+            mk("日本", 0.0, 0.0, 20.0, 20.0),
+            mk("語", 22.0, 0.0, 12.0, 20.0),
+            mk("。", 35.0, 0.0, 10.0, 20.0),
+        ];
+        assert_eq!(join_ocr_words(&cjk), "日本語。");
+        let ko = vec![
+            mk("안녕", 0.0, 0.0, 20.0, 20.0),
+            mk("하세요", 22.0, 0.0, 30.0, 20.0),
+        ];
+        assert_eq!(join_ocr_words(&ko), "안녕하세요");
+        let mixed = vec![
+            mk("Rust", 0.0, 0.0, 40.0, 20.0),
+            mk("入門", 44.0, 0.0, 24.0, 20.0),
+        ];
+        assert_eq!(join_ocr_words(&mixed), "Rust 入門");
+        // Multi-word cell header stays merged in one TSV column when gap <= 0.65 * line height.
+        let multi_hdr = OcrDocument {
+            lines: vec![
+                OcrLine::from_words(vec![
+                    mk("Unit", 10.0, 10.0, 32.0, 20.0),
+                    mk("Price", 47.0, 10.0, 38.0, 20.0),
+                    mk("Qty", 200.0, 10.0, 30.0, 20.0),
+                ])
+                .unwrap(),
+                OcrLine::from_words(vec![
+                    mk("12.5", 10.0, 50.0, 32.0, 20.0),
+                    mk("4", 200.0, 50.0, 14.0, 20.0),
+                ])
+                .unwrap(),
+            ],
+            engine_used: OcrEngineMode::Fast,
+            fallback_used: false,
+            image_width: 400,
+            image_height: 200,
+        };
+        assert_eq!(extract_table_tsv(&multi_hdr), "Unit Price\tQty\n12.5\t4");
     }
 }

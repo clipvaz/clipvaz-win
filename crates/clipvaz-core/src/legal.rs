@@ -14,7 +14,7 @@ pub struct LegalSection {
 }
 
 pub const LEGAL_EFFECTIVE_DATE: &str = "December 28, 2026";
-pub const LEGAL_APP_VERSION: &str = "0.1.3";
+pub const LEGAL_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LEGAL_PUBLISHER: &str = "Clipvaz Project";
 
 pub const PRIVACY_SECTIONS: &[LegalSection] = &[
@@ -51,6 +51,7 @@ pub const PRIVACY_SECTIONS: &[LegalSection] = &[
             "- Exchange Rates: fetches currency JSON from Frankfurter with a 12-hour TTL cache.",
             "- Optional AI Assistant (disabled by default): sends selected non-sensitive text only when enabled to your configured provider (OpenAI, Gemini, Groq, OpenRouter, or local Ollama). Sensitive items are blocked.",
             "- Optional Model Packs (user-initiated): downloads OCR (~15.6 MB) or translation models from huggingface.co.",
+            "- Software Updates (opt-in or user-initiated): checks api.github.com/repos/clipvaz/clipvaz-win/releases/latest and downloads SHA-256-verified release artifacts from github.com when enabled or triggered in Settings > Updates.",
             "- LAN QR Share (user-initiated): runs an ephemeral local http:// server on your LAN IP with a 128-bit random token and 180-second TTL.",
         ],
     },
@@ -82,7 +83,7 @@ pub const PRIVACY_SECTIONS: &[LegalSection] = &[
     LegalSection {
         heading: "9. Updates & Contact",
         paragraphs: &[
-            "This policy applies to Clipvaz v0.1.3 (effective December 28, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
+            "This policy applies to Clipvaz v0.1.4 (effective December 28, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
         ],
     },
 ];

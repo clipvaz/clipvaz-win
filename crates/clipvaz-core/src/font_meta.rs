@@ -1,18 +1,34 @@
-//! Pure, zero-dependency OpenType / TrueType (`TTF`/`OTF`) `name` table reader.
+//! Pure, zero-dependency OpenType / TrueType (`TTF`/`OTF`/`TTC`) `name` table reader.
 //! Extracts the human-readable font family name from a bounded file prefix (`<= 256 KiB`)
 //! so `clipvaz-ui` can render live `FR_PRIVATE` font specimens (`RMP-02`, `RMP-05`).
 
 /// Maximum bytes read from the start of a font file to locate the `name` table.
 pub const MAX_FONT_HEADER_BYTES: usize = 256 * 1024;
 const NAME_TAG: u32 = u32::from_be_bytes(*b"name");
+const TTCF_TAG: u32 = u32::from_be_bytes(*b"ttcf");
 
 /// Extracts the font family name (Name ID `16` Typographic Family preferred, fallback `1` Family)
-/// from an OpenType/TrueType SFNT buffer.
+/// from an OpenType/TrueType SFNT buffer (including TrueType Collection `.ttc` headers).
 pub fn parse_font_family_name(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 12 {
         return None;
     }
-    let sfnt = read_u32_be(bytes, 0)?;
+    let first_tag = read_u32_be(bytes, 0)?;
+    let sfnt_offset = if first_tag == TTCF_TAG {
+        // TTC header: tag(4) + major/minor(4) + numFonts(4) + offsetTable[0](4)
+        let num_fonts = read_u32_be(bytes, 8)?;
+        if num_fonts == 0 || bytes.len() < 16 {
+            return None;
+        }
+        let off = read_u32_be(bytes, 12)? as usize;
+        if off.checked_add(12)? > bytes.len() {
+            return None;
+        }
+        off
+    } else {
+        0
+    };
+    let sfnt = read_u32_be(bytes, sfnt_offset)?;
     // Valid SFNT signatures: TrueType (0x00010000), CFF/OTF ("OTTO"), or Apple ("true").
     if sfnt != 0x0001_0000
         && sfnt != u32::from_be_bytes(*b"OTTO")
@@ -20,14 +36,14 @@ pub fn parse_font_family_name(bytes: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let num_tables = read_u16_be(bytes, 4)? as usize;
+    let num_tables = read_u16_be(bytes, sfnt_offset + 4)? as usize;
     if num_tables == 0 || num_tables > 256 {
         return None;
     }
     let mut name_table_off = None;
     let mut name_table_len = 0usize;
     for i in 0..num_tables {
-        let rec = 12 + i * 16;
+        let rec = sfnt_offset.checked_add(12 + i * 16)?;
         if rec + 16 > bytes.len() {
             break;
         }
@@ -150,6 +166,25 @@ mod tests {
             parse_font_family_name(&ttf).as_deref(),
             Some("Inter Display")
         );
+        // Build a minimal TTC wrapping the TTF at offset 16 (and adjust its internal name table offset).
+        let mut inner = ttf.clone();
+        let adj_name_off = 16u32 + 28u32;
+        inner[20..24].copy_from_slice(&adj_name_off.to_be_bytes());
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes()); // numFonts = 1
+        ttc.extend_from_slice(&16u32.to_be_bytes()); // offsetTable[0] = 16
+        ttc.extend_from_slice(&inner);
+        assert_eq!(
+            parse_font_family_name(&ttc).as_deref(),
+            Some("Inter Display")
+        );
+
+        // Corrupt / zero-font TTC fails closed.
+        let mut bad_ttc = vec![0u8; 16];
+        bad_ttc[0..4].copy_from_slice(b"ttcf");
+        assert!(parse_font_family_name(&bad_ttc).is_none());
         assert!(parse_font_family_name(b"not a font").is_none());
         assert!(parse_font_family_name(&[]).is_none());
     }

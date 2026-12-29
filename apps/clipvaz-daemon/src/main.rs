@@ -48,6 +48,8 @@ mod log;
 #[cfg(windows)]
 mod ocr_addon;
 #[cfg(windows)]
+mod os_artifacts;
+#[cfg(windows)]
 mod paste;
 #[cfg(windows)]
 mod pdf_compress;
@@ -69,6 +71,8 @@ mod subprocess;
 mod translate;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod update_check;
 #[cfg(windows)]
 mod win_clipboard;
 #[cfg(windows)]
@@ -258,7 +262,26 @@ fn main() -> ExitCode {
                     }
                     let state = std::sync::Arc::new(ipc::DaemonState::new(store));
                     state.set_stop_event(guard.stop_event());
+                    if !no_tray && !state.get_autostart_initialized() {
+                        match autostart::set_autostart(true) {
+                            Ok(_) => state.set_autostart_initialized(),
+                            Err(err) => {
+                                eprintln!(
+                                    "clipvaz-daemon: default autostart registration failed: win32 error {err}"
+                                );
+                            }
+                        }
+                    }
                     capture::set_instance_key(&instance_key);
+                    capture::set_allow_win_v_hook(!no_tray);
+                    state.updater.set_instance_key(&instance_key);
+                    state.updater.init_on_startup();
+                    if !no_tray {
+                        state.updater.start_auto_check_thread(
+                            std::sync::Arc::clone(&state.store),
+                            guard.stop_event(),
+                        );
+                    }
                     let capture_svc =
                         match capture::CaptureService::start(std::sync::Arc::clone(&state)) {
                             Ok(svc) => svc,

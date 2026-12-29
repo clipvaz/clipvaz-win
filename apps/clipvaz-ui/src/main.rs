@@ -31,7 +31,12 @@ mod popup_menus;
 mod popup_paint;
 mod popup_state;
 mod preview_cards;
+mod preview_dock;
+mod preview_inspectors;
+mod preview_model;
 mod preview_popover;
+mod preview_shell;
+mod preview_toolbar;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
@@ -51,6 +56,8 @@ mod subview_ui;
 #[cfg(windows)]
 mod tray_menu;
 mod ui_prefs;
+#[cfg(windows)]
+mod update_ui;
 #[cfg(windows)]
 mod view_router;
 #[cfg(windows)]
@@ -200,6 +207,28 @@ fn main() -> ExitCode {
             }
         }
         #[cfg(windows)]
+        Some("--live-crop") if args.len() == 6 => {
+            let (Ok(target), Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                args[1].parse::<usize>(),
+                args[2].parse::<i32>(),
+                args[3].parse::<i32>(),
+                args[4].parse::<i32>(),
+                args[5].parse::<i32>(),
+            ) else {
+                attach_parent_console_for_cli();
+                eprintln!("clipvaz-ui: invalid live-crop arguments");
+                return ExitCode::from(1);
+            };
+            match sticker::run_live_crop_sticker(target, l, t, r, b) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    attach_parent_console_for_cli();
+                    print_err_safe(&format!("clipvaz-ui: live-crop failed: {msg}"));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
         Some("--tray-menu") if args.len() == 3 => {
             let (Ok(x), Ok(y)) = (args[1].parse::<i32>(), args[2].parse::<i32>()) else {
                 attach_parent_console_for_cli();
@@ -219,7 +248,7 @@ fn main() -> ExitCode {
             match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::Settings) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(msg) => {
-                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    eprintln!("clipvaz-ui: popup failed: {msg}");
                     ExitCode::from(1)
                 }
             }
@@ -239,7 +268,7 @@ fn main() -> ExitCode {
             match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::PasteStatus) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(msg) => {
-                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    eprintln!("clipvaz-ui: popup failed: {msg}");
                     ExitCode::from(1)
                 }
             }

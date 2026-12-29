@@ -96,15 +96,7 @@ pub struct ContextualChip {
     pub is_warning: bool,
 }
 
-/// Minimal clip kind needed by the pure core resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SmartClipKind {
-    Text,
-    RichText,
-    Table,
-    Image,
-    FileList,
-}
+use crate::ClipKind;
 
 /// Complete resolved Smart Chips bundle for a single clip (suitable for caching per `clip_id`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -312,13 +304,13 @@ pub fn strip_hidden_chars(text: &str) -> String {
     out
 }
 
-pub use crate::bounded_utf8_prefix;
+use crate::bounded_utf8_prefix;
 
 /// Resolves BOTH Smart Grab Chips and Contextual Insight & Action Chips for a clip.
 /// Enforces the **Sensitive Data Guard** (`is_sensitive == true` => zero Smart Grab Chips)
 /// and the **64 KiB scan limit**.
 pub fn resolve_clip_smart_chips(
-    kind: SmartClipKind,
+    kind: ClipKind,
     text: &str,
     is_sensitive: bool,
     target_is_terminal: bool,
@@ -335,10 +327,7 @@ pub fn resolve_clip_smart_chips(
 
     // 1. Contextual Insight & Action Chips
     if target_is_terminal
-        && matches!(
-            kind,
-            SmartClipKind::Text | SmartClipKind::RichText | SmartClipKind::Table
-        )
+        && matches!(kind, ClipKind::Text | ClipKind::RichText | ClipKind::Table)
         && scan.contains('\n')
     {
         contextual.push(ContextualChip {
@@ -350,10 +339,7 @@ pub fn resolve_clip_smart_chips(
     }
 
     if hidden_chars_count > 0
-        && matches!(
-            kind,
-            SmartClipKind::Text | SmartClipKind::RichText | SmartClipKind::Table
-        )
+        && matches!(kind, ClipKind::Text | ClipKind::RichText | ClipKind::Table)
     {
         contextual.push(ContextualChip {
             icon: "\u{E7BA}",
@@ -367,11 +353,11 @@ pub fn resolve_clip_smart_chips(
         });
     }
 
-    if kind == SmartClipKind::Image
+    if kind == ClipKind::Image
         && let Some(qr_val) = qr_detected
         && !qr_val.trim().is_empty()
     {
-        let preview = truncate_chip_label(qr_val.trim(), 18);
+        let preview = crate::truncate_ellipsis(qr_val.trim(), 18);
         contextual.push(ContextualChip {
             icon: "\u{ED14}",
             label: format!("QR · {preview}"),
@@ -380,11 +366,8 @@ pub fn resolve_clip_smart_chips(
         });
     }
 
-    if matches!(
-        kind,
-        SmartClipKind::Text | SmartClipKind::RichText | SmartClipKind::Table
-    ) {
-        if kind == SmartClipKind::Table
+    if matches!(kind, ClipKind::Text | ClipKind::RichText | ClipKind::Table) {
+        if kind == ClipKind::Table
             || detect_tsv_table(scan).is_some()
             || csv_dimensions(scan).is_some()
         {
@@ -421,10 +404,8 @@ pub fn resolve_clip_smart_chips(
     }
 
     // 2. Smart Grab Chips (Entity Extraction for longer text clips > 40 chars)
-    let grab = if matches!(
-        kind,
-        SmartClipKind::Text | SmartClipKind::RichText | SmartClipKind::Table
-    ) && scan.chars().count() >= MIN_SMART_GRAB_CHARS
+    let grab = if matches!(kind, ClipKind::Text | ClipKind::RichText | ClipKind::Table)
+        && scan.chars().count() >= MIN_SMART_GRAB_CHARS
     {
         extract_smart_grab_chips(scan, custom_rules)
     } else {
@@ -513,7 +494,7 @@ pub fn extract_smart_grab_chips(text: &str, custom_rules: &[CustomChipRule]) -> 
                 &mut out,
                 SmartGrabChip {
                     kind: GrabChipKind::Email,
-                    label: truncate_chip_label(tok_clean, 24),
+                    label: crate::truncate_ellipsis(tok_clean, 24),
                     value: tok_clean.to_owned(),
                     has_tracking: false,
                     secondary: ChipSecondaryAction::CopyOnly,
@@ -543,7 +524,7 @@ pub fn extract_smart_grab_chips(text: &str, custom_rules: &[CustomChipRule]) -> 
                 &mut out,
                 SmartGrabChip {
                     kind: GrabChipKind::CodePattern,
-                    label: truncate_chip_label(tok_clean, 22),
+                    label: crate::truncate_ellipsis(tok_clean, 22),
                     value: tok_clean.to_owned(),
                     has_tracking: false,
                     secondary: ChipSecondaryAction::CopyOnly,
@@ -558,7 +539,7 @@ pub fn extract_smart_grab_chips(text: &str, custom_rules: &[CustomChipRule]) -> 
             &mut out,
             SmartGrabChip {
                 kind: GrabChipKind::Currency,
-                label: truncate_chip_label(&amount, 20),
+                label: crate::truncate_ellipsis(&amount, 20),
                 value: amount,
                 has_tracking: false,
                 secondary: ChipSecondaryAction::CopyOnly,
@@ -580,7 +561,7 @@ pub fn extract_smart_grab_chips(text: &str, custom_rules: &[CustomChipRule]) -> 
                 &mut out,
                 SmartGrabChip {
                     kind: GrabChipKind::Unit,
-                    label: truncate_chip_label(&span.original, 22),
+                    label: crate::truncate_ellipsis(&span.original, 22),
                     value: span.original,
                     has_tracking: false,
                     secondary: ChipSecondaryAction::CopyOnly,
@@ -610,7 +591,7 @@ pub fn extract_smart_grab_chips(text: &str, custom_rules: &[CustomChipRule]) -> 
                             &mut out,
                             SmartGrabChip {
                                 kind: GrabChipKind::CustomPattern,
-                                label: truncate_chip_label(&val, 22),
+                                label: crate::truncate_ellipsis(&val, 22),
                                 value: val,
                                 has_tracking: false,
                                 secondary: ChipSecondaryAction::CopyOnly,
@@ -636,18 +617,7 @@ fn compact_url_label(url: &str) -> String {
     let without_www = without_scheme
         .strip_prefix("www.")
         .unwrap_or(without_scheme);
-    truncate_chip_label(without_www, 22)
-}
-
-fn truncate_chip_label(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    crate::truncate_ellipsis(without_www, 22)
 }
 
 fn extract_phone_token(tok: &str) -> Option<String> {
@@ -854,7 +824,7 @@ pub fn resolve_recommended_chips(
                     score,
                     entry.last_used_ms,
                     cand.id,
-                    truncate_chip_label(first_line, 24),
+                    crate::truncate_ellipsis(first_line, 24),
                 ));
             }
         }
@@ -927,7 +897,7 @@ mod tests {
             name: "Project".to_owned(),
             pattern: r"PRJ-\d{5}".to_owned(),
         }];
-        let chips = resolve_clip_smart_chips(SmartClipKind::Text, text, false, false, &rules, None);
+        let chips = resolve_clip_smart_chips(ClipKind::Text, text, false, false, &rules, None);
 
         assert!(
             chips
@@ -1003,7 +973,7 @@ mod tests {
     #[test]
     fn sensitive_items_never_expose_smart_grab_chips() {
         let secret = "https://secret.internal/token?a=1 contact admin@corp.dev 081234567890 Rp 500.000 INV-2026-0001";
-        let chips = resolve_clip_smart_chips(SmartClipKind::Text, secret, true, true, &[], None);
+        let chips = resolve_clip_smart_chips(ClipKind::Text, secret, true, true, &[], None);
         assert!(chips.grab.is_empty());
         assert!(chips.contextual.is_empty());
     }
@@ -1028,7 +998,7 @@ mod tests {
     #[test]
     fn contextual_chips_detect_hidden_chars_and_terminal_safety() {
         let text = "echo\u{00A0}hello\nrm -rf /tmp/test";
-        let chips = resolve_clip_smart_chips(SmartClipKind::Text, text, false, true, &[], None);
+        let chips = resolve_clip_smart_chips(ClipKind::Text, text, false, true, &[], None);
         assert_eq!(chips.hidden_chars_count, 1);
         // Normal Windows CRLF, spaces, tabs, smart quotes & emoji ZWJ must NOT false-trigger.
         assert_eq!(count_hidden_chars("Line 1\r\nLine 2\t“Quoted” 👨‍👩‍👧‍👦"), 0);
@@ -1056,10 +1026,10 @@ mod tests {
         );
 
         // Smart QR chip hides completely on images without QR, and appears only when detected!
-        let img_no_qr = resolve_clip_smart_chips(SmartClipKind::Image, "", false, false, &[], None);
+        let img_no_qr = resolve_clip_smart_chips(ClipKind::Image, "", false, false, &[], None);
         assert!(img_no_qr.contextual.is_empty());
         let img_with_qr = resolve_clip_smart_chips(
-            SmartClipKind::Image,
+            ClipKind::Image,
             "",
             false,
             false,

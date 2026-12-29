@@ -282,7 +282,6 @@ pub struct TemplateFormState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     ClearHistory { rev: u64 },
-    ToggleWinVOverride { enable: bool },
     ExportConfigPack,
     ImportConfigPack,
     SafeTerminalPaste { clip_id: u64, flattened: String },

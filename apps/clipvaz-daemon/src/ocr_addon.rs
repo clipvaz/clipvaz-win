@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clipvaz_protocol::{AddonInstallPhase, AddonInstallStatusDto, OcrDocumentDto, WireErrorCode};
 
 use crate::addon_installer::{
-    SingleFlightAddon, addon_dir_from_env, dir_disk_bytes, remove_addon_dir_safely,
+    SingleFlightAddon, addon_dir_from_env, is_symlink_dir, remove_addon_dir_safely,
     unique_staging_dir,
 };
+use crate::os_artifacts::dir_disk_bytes_recursive;
 
 /// Compact PP-OCRv4 Mobile ONNX pack (~15.6 MB total, Apache-2.0).
 const OCR_PACK_FILES: [(&str, &str, u64); 3] = [
@@ -51,19 +52,22 @@ pub fn ocr_addon_root_dir() -> PathBuf {
     addon_dir_from_env("CLIPVAZ_OCR_ADDON_DIR", "ocr")
 }
 
-/// Returns `true` when all required Accurate OCR model files are present and non-empty on disk.
+/// Returns `true` when all required Accurate OCR model files are regular non-symlink files on disk.
 pub fn is_accurate_ocr_installed() -> bool {
     let dir = ocr_addon_root_dir();
+    if is_symlink_dir(&dir) {
+        return false;
+    }
     ["det.onnx", "rec.onnx", "dict.txt"].iter().all(|name| {
-        fs::metadata(dir.join(name))
-            .map(|m| m.is_file() && m.len() > 0)
+        fs::symlink_metadata(dir.join(name))
+            .map(|m| m.file_type().is_file() && m.len() > 0)
             .unwrap_or(false)
     })
 }
 
 /// Computes total disk bytes used by the Accurate OCR add-on directory.
 pub fn ocr_addon_disk_bytes() -> u64 {
-    dir_disk_bytes(&ocr_addon_root_dir())
+    dir_disk_bytes_recursive(&ocr_addon_root_dir())
 }
 
 /// Removes all downloaded Accurate OCR add-on files to free disk space.
@@ -81,6 +85,18 @@ pub fn remove_ocr_addon() -> Result<u64, std::io::Error> {
 pub fn start_ocr_addon_install() -> AddonInstallStatusDto {
     if is_accurate_ocr_installed() {
         return addon().mark_completed(ocr_addon_disk_bytes());
+    }
+    // Fail fast while PP-OCRv4 `--ocr` worker and pinned `manifest.json` are not yet shipped,
+    // avoiding a wasted ~15.6 MB download that would always fail closed at verification.
+    if !crate::addon_installer::worker_supports_ocr() {
+        return AddonInstallStatusDto {
+            preset: "ocr_accurate".to_owned(),
+            target_lang: "all".to_owned(),
+            phase: AddonInstallPhase::Failed,
+            downloaded_bytes: 0,
+            total_bytes: total_estimated_bytes(),
+            error_code: Some(WireErrorCode::Unavailable),
+        };
     }
     let (cancel_flag, my_attempt) = match addon().begin_attempt() {
         Ok(pair) => pair,
@@ -102,19 +118,17 @@ pub fn start_ocr_addon_install() -> AddonInstallStatusDto {
                 );
                 return;
             }
-            let res = run_ocr_pipeline(&staging_dir, &dir, my_attempt, &cancel_flag);
-            let _ = fs::remove_dir_all(&staging_dir);
-            if !res {
-                if cancel_flag.load(Ordering::Acquire) {
-                    addon().set_phase(my_attempt, AddonInstallPhase::Cancelled, None);
-                } else {
-                    addon().set_phase(
-                        my_attempt,
-                        AddonInstallPhase::Failed,
-                        Some(WireErrorCode::Unavailable),
-                    );
+            match run_ocr_pipeline(&staging_dir, &dir, my_attempt, &cancel_flag) {
+                Ok(()) => {}
+                Err(code) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        addon().set_phase(my_attempt, AddonInstallPhase::Cancelled, None);
+                    } else {
+                        addon().set_phase(my_attempt, AddonInstallPhase::Failed, Some(code));
+                    }
                 }
             }
+            let _ = fs::remove_dir_all(&staging_dir);
         });
     if spawned.is_err() {
         let _g = addon().worker_guard();
@@ -128,18 +142,23 @@ pub fn start_ocr_addon_install() -> AddonInstallStatusDto {
     poll_ocr_addon_install()
 }
 
-fn run_ocr_pipeline(staging_dir: &Path, dir: &Path, attempt_id: u64, cancel: &AtomicBool) -> bool {
+fn run_ocr_pipeline(
+    staging_dir: &Path,
+    dir: &Path,
+    attempt_id: u64,
+    cancel: &AtomicBool,
+) -> Result<(), WireErrorCode> {
     let total_est = total_estimated_bytes();
     let mut done_bytes = 0u64;
     let dl_policy = crate::egress::EgressPolicy::download_pack(64 * 1024 * 1024, 120_000);
     for (name, url, _est_sz) in OCR_PACK_FILES {
         if cancel.load(Ordering::Acquire) {
-            return false;
+            return Err(WireErrorCode::Unavailable);
         }
         let part_path = staging_dir.join(format!("{name}.part"));
         let staged_path = staging_dir.join(name);
         let base_done = done_bytes;
-        let Ok(len) =
+        let len =
             crate::egress::download_to_file(url, &part_path, &dl_policy, cancel, &mut |bytes| {
                 addon().update_progress(
                     attempt_id,
@@ -148,39 +167,55 @@ fn run_ocr_pipeline(staging_dir: &Path, dir: &Path, attempt_id: u64, cancel: &At
                     total_est.max(base_done + bytes),
                 );
             })
-        else {
-            return false;
-        };
+            .map_err(crate::egress::egress_error_to_wire_code)?;
         if fs::rename(&part_path, &staged_path).is_err() {
-            return false;
+            return Err(WireErrorCode::Unavailable);
         }
         done_bytes += len;
         addon().update_progress(attempt_id, cancel, done_bytes, total_est.max(done_bytes));
     }
 
     if !addon().set_verifying(attempt_id, cancel) {
-        return false;
+        return Err(WireErrorCode::Unavailable);
     }
     // Fail closed: never promote remote ONNX files without a verified BLAKE3 manifest (`C1`).
     if crate::addon_installer::verify_staging_manifest(staging_dir).is_err() {
-        return false;
+        return Err(WireErrorCode::InvalidInput);
     }
 
     let promoted = {
         let _guard = addon().io_lock();
-        if cancel.load(Ordering::Acquire) || fs::create_dir_all(dir).is_err() {
-            return false;
+        if cancel.load(Ordering::Acquire) || is_symlink_dir(dir) || fs::create_dir_all(dir).is_err()
+        {
+            return Err(WireErrorCode::Unavailable);
         }
-        OCR_PACK_FILES.iter().all(|(name, _, _)| {
-            !cancel.load(Ordering::Acquire)
-                && fs::rename(staging_dir.join(name), dir.join(name)).is_ok()
-        })
+        let mut moved = Vec::with_capacity(OCR_PACK_FILES.len());
+        let mut ok = true;
+        for (name, _, _) in OCR_PACK_FILES {
+            if cancel.load(Ordering::Acquire) {
+                ok = false;
+                break;
+            }
+            let dest = dir.join(name);
+            if fs::rename(staging_dir.join(name), &dest).is_ok() {
+                moved.push(dest);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            for p in moved {
+                let _ = fs::remove_file(p);
+            }
+        }
+        ok
     };
     if !promoted {
-        return false;
+        return Err(WireErrorCode::Unavailable);
     }
     addon().finish_completed(attempt_id, cancel, ocr_addon_disk_bytes());
-    true
+    Ok(())
 }
 
 pub fn poll_ocr_addon_install() -> AddonInstallStatusDto {

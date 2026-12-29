@@ -53,6 +53,79 @@ pub struct ThumbnailBgra {
     pub bgra_premul: Vec<u8>,
 }
 
+/// Premultiplied-alpha-safe RGB color inversion for quick dark/light icon contrast checks.
+pub fn invert_bgra_rgb(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let (chunks, rem) = src.as_chunks::<4>();
+    for px in chunks {
+        let a = px[3];
+        out.push(a.saturating_sub(px[0]));
+        out.push(a.saturating_sub(px[1]));
+        out.push(a.saturating_sub(px[2]));
+        out.push(a);
+    }
+    out.extend_from_slice(rem);
+    out
+}
+
+/// Returns `true` if any pixel in a BGRA8 buffer has alpha `< 255`.
+pub fn has_transparent_pixels(bgra: &[u8]) -> bool {
+    if bgra.len() < 4 || !bgra.len().is_multiple_of(4) {
+        return false;
+    }
+    bgra.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
+}
+
+/// Applies TIFF EXIF Orientation (`1..=8`) to a premultiplied BGRA8 thumbnail.
+/// Orientation `1` or out-of-range values return the thumbnail unchanged.
+pub fn apply_exif_orientation_bgra(thumb: ThumbnailBgra, orientation: u16) -> ThumbnailBgra {
+    if !(2..=8).contains(&orientation) || thumb.width == 0 || thumb.height == 0 {
+        return thumb;
+    }
+    let w = thumb.width as usize;
+    let h = thumb.height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if thumb.bgra_premul.len() < expected {
+        return thumb;
+    }
+    let swap = matches!(orientation, 5..=8);
+    let (dst_w, dst_h) = if swap { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; expected];
+    let src = &thumb.bgra_premul;
+    for sy in 0..h {
+        for sx in 0..w {
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - sx, sy),         // Flip horizontal
+                3 => (w - 1 - sx, h - 1 - sy), // Rotate 180
+                4 => (sx, h - 1 - sy),         // Flip vertical
+                5 => (sy, sx),                 // Transpose
+                6 => (h - 1 - sy, sx),         // Rotate 90 CW
+                7 => (h - 1 - sy, w - 1 - sx), // Transverse
+                8 => (sy, w - 1 - sx),         // Rotate 270 CW
+                _ => (sx, sy),
+            };
+            let si = (sy * w + sx) * 4;
+            let di = (dy * dst_w + dx) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    ThumbnailBgra {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        orig_width: if swap {
+            thumb.orig_height
+        } else {
+            thumb.orig_width
+        },
+        orig_height: if swap {
+            thumb.orig_width
+        } else {
+            thumb.orig_height
+        },
+        bgra_premul: out,
+    }
+}
+
 /// Validated dimensions parsed from a PNG `IHDR` chunk without decoding pixels (`AC-03.7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PngMetadata {
@@ -341,6 +414,232 @@ pub fn format_image_preview(width: u32, height: u32, byte_len: usize) -> String 
     } else {
         let kb = (byte_len / 1024).max(1);
         format!("Image {width}×{height} · {kb} KB")
+    }
+}
+
+/// Annotation tool selected in the image Annotate / Redact overlay (`ZoomIt` inspired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotateTool {
+    #[default]
+    Blur,
+    Arrow,
+    Rect,
+    Ellipse,
+    Line,
+    Highlight,
+}
+
+impl AnnotateTool {
+    pub const ALL: [Self; 6] = [
+        Self::Blur,
+        Self::Arrow,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Line,
+        Self::Highlight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blur => "Blur",
+            Self::Arrow => "Arrow",
+            Self::Rect => "Rect",
+            Self::Ellipse => "Oval",
+            Self::Line => "Line",
+            Self::Highlight => "Mark",
+        }
+    }
+}
+
+/// Curated 5-dot annotation palette: Red, Blue, Green, White, Black.
+pub const ANNOTATE_COLORS: [u32; 5] = [0xEF4444, 0x3B82F6, 0x22C55E, 0xFFFFFF, 0x111318];
+
+fn blend_pixel_bgra(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, rgb: u32, alpha: u8) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+    if idx + 4 > buf.len() {
+        return;
+    }
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    buf[idx] = ((sb * a + u32::from(buf[idx]) * inv + 127) / 255) as u8;
+    buf[idx + 1] = ((sg * a + u32::from(buf[idx + 1]) * inv + 127) / 255) as u8;
+    buf[idx + 2] = ((sr * a + u32::from(buf[idx + 2]) * inv + 127) / 255) as u8;
+    buf[idx + 3] = (a + (u32::from(buf[idx + 3]) * inv + 127) / 255) as u8;
+}
+
+const MAX_ANNOTATE_STROKE: i32 = 64;
+
+fn stamp_disc_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    center: (i32, i32),
+    r: i32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let (w, h) = dims;
+    let (cx, cy) = center;
+    let rad = r.clamp(0, MAX_ANNOTATE_STROKE / 2);
+    let r2 = rad * rad;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            if dx * dx + dy * dy <= r2 {
+                blend_pixel_bgra(
+                    buf,
+                    w,
+                    h,
+                    cx.saturating_add(dx),
+                    cy.saturating_add(dy),
+                    rgb,
+                    alpha,
+                );
+            }
+        }
+    }
+}
+
+/// Draws a thick line segment into a premultiplied BGRA8 buffer.
+pub fn draw_line_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    p0: (i32, i32),
+    p1: (i32, i32),
+    stroke: i32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let (w, h) = dims;
+    if w == 0 || h == 0 || buf.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return;
+    }
+    let dx = i64::from(p1.0) - i64::from(p0.0);
+    let dy = i64::from(p1.1) - i64::from(p0.1);
+    let max_span = i64::from(w.max(h)).saturating_mul(2).max(1);
+    let raw_steps = dx.abs().max(dy.abs());
+    let steps = raw_steps.min(max_span);
+    let r = (stroke.clamp(1, MAX_ANNOTATE_STROKE) / 2).max(1);
+    if steps == 0 {
+        stamp_disc_bgra(buf, (w, h), p0, r, rgb, alpha);
+        return;
+    }
+    let dx_f = dx as f64;
+    let dy_f = dy as f64;
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let x = (f64::from(p0.0) + dx_f * t)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let y = (f64::from(p0.1) + dy_f * t)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        stamp_disc_bgra(buf, (w, h), (x, y), r, rgb, alpha);
+    }
+}
+
+/// Draws an arrow from `p0` to `p1` with symmetric ±30° arrowhead wings.
+pub fn draw_arrow_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    p0: (i32, i32),
+    p1: (i32, i32),
+    stroke: i32,
+    rgb: u32,
+) {
+    draw_line_bgra(buf, dims, p0, p1, stroke, rgb, 255);
+    let dx = (p1.0 - p0.0) as f32;
+    let dy = (p1.1 - p0.1) as f32;
+    let len = dx.hypot(dy);
+    if len < 4.0 {
+        return;
+    }
+    let head = (len * 0.25).clamp((stroke * 3) as f32, (stroke * 6).max(18) as f32);
+    let angle = dy.atan2(dx);
+    let spread = 0.52f32; // ~30 deg
+    for sign in [-1.0f32, 1.0f32] {
+        let a = angle + std::f32::consts::PI + sign * spread;
+        let wx = (p1.0 as f32 + head * a.cos()).round() as i32;
+        let wy = (p1.1 as f32 + head * a.sin()).round() as i32;
+        draw_line_bgra(buf, dims, p1, (wx, wy), stroke, rgb, 255);
+    }
+}
+
+/// Draws a rectangular outline into a premultiplied BGRA8 buffer.
+pub fn draw_rect_outline_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    bounds: [u32; 4],
+    stroke: i32,
+    rgb: u32,
+) {
+    let (x0, y0, x1, y1) = (
+        bounds[0].min(bounds[2]) as i32,
+        bounds[1].min(bounds[3]) as i32,
+        bounds[0].max(bounds[2]) as i32,
+        bounds[1].max(bounds[3]) as i32,
+    );
+    draw_line_bgra(buf, dims, (x0, y0), (x1, y0), stroke, rgb, 255);
+    draw_line_bgra(buf, dims, (x1, y0), (x1, y1), stroke, rgb, 255);
+    draw_line_bgra(buf, dims, (x1, y1), (x0, y1), stroke, rgb, 255);
+    draw_line_bgra(buf, dims, (x0, y1), (x0, y0), stroke, rgb, 255);
+}
+
+/// Draws an elliptical outline inscribed in `bounds` into a premultiplied BGRA8 buffer.
+pub fn draw_ellipse_outline_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    bounds: [u32; 4],
+    stroke: i32,
+    rgb: u32,
+) {
+    let (w, h) = dims;
+    if w == 0 || h == 0 || buf.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return;
+    }
+    let x0 = bounds[0].min(bounds[2]) as f32;
+    let y0 = bounds[1].min(bounds[3]) as f32;
+    let x1 = bounds[0].max(bounds[2]) as f32;
+    let y1 = bounds[1].max(bounds[3]) as f32;
+    let rx = ((x1 - x0) * 0.5).max(1.0);
+    let ry = ((y1 - y0) * 0.5).max(1.0);
+    let cx = x0 + rx;
+    let cy = y0 + ry;
+    let perim = 2.0 * std::f32::consts::PI * ((rx * rx + ry * ry) * 0.5).sqrt();
+    let steps = (perim * 1.2).clamp(24.0, 2048.0) as usize;
+    let r = (stroke / 2).max(1);
+    for i in 0..steps {
+        let th = (i as f32 / steps as f32) * 2.0 * std::f32::consts::PI;
+        let px = (cx + rx * th.cos()).round() as i32;
+        let py = (cy + ry * th.sin()).round() as i32;
+        stamp_disc_bgra(buf, (w, h), (px, py), r, rgb, 255);
+    }
+}
+
+/// Fills a translucent highlighter rectangle directly into a premultiplied BGRA8 buffer.
+pub fn draw_highlight_rect_bgra(
+    buf: &mut [u8],
+    dims: (u32, u32),
+    bounds: [u32; 4],
+    rgb: u32,
+    alpha: u8,
+) {
+    let (w, h) = dims;
+    if w == 0 || h == 0 || buf.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return;
+    }
+    let x0 = bounds[0].min(bounds[2]).min(w) as i32;
+    let y0 = bounds[1].min(bounds[3]).min(h) as i32;
+    let x1 = bounds[0].max(bounds[2]).min(w) as i32;
+    let y1 = bounds[1].max(bounds[3]).min(h) as i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_pixel_bgra(buf, w, h, x, y, rgb, alpha);
+        }
     }
 }
 
@@ -798,6 +1097,58 @@ mod tests {
         assert_eq!(
             fit_dimensions(1_654, 2_339, MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT),
             (905, 1_280)
+        );
+    }
+
+    #[test]
+    fn exif_orientation_rotates_pixels_and_detects_transparency() {
+        // 2x1 image: left=red, right=blue (opaque).
+        let base = ThumbnailBgra {
+            width: 2,
+            height: 1,
+            orig_width: 20,
+            orig_height: 10,
+            bgra_premul: vec![0, 0, 255, 255, 255, 0, 0, 255],
+        };
+        assert!(!has_transparent_pixels(&base.bgra_premul));
+        let rot90 = apply_exif_orientation_bgra(base.clone(), 6);
+        assert_eq!((rot90.width, rot90.height), (1, 2));
+        assert_eq!((rot90.orig_width, rot90.orig_height), (10, 20));
+        assert_eq!(&rot90.bgra_premul[0..4], &[0, 0, 255, 255]); // top = red
+        assert_eq!(&rot90.bgra_premul[4..8], &[255, 0, 0, 255]); // bottom = blue
+
+        let flip = apply_exif_orientation_bgra(base, 2);
+        assert_eq!(&flip.bgra_premul[0..4], &[255, 0, 0, 255]); // swapped left = blue
+
+        let trans = vec![0, 0, 0, 128];
+        assert!(has_transparent_pixels(&trans));
+
+        let inv = invert_bgra_rgb(&[10, 50, 100, 200]);
+        assert_eq!(inv, vec![190, 150, 100, 200]);
+    }
+
+    #[test]
+    fn annotation_shapes_draw_safely_and_clamp_oob() {
+        let mut buf = vec![0u8; 40 * 40 * 4];
+        draw_line_bgra(&mut buf, (40, 40), (-5, 5), (45, 5), 2, 0xEF4444, 255);
+        assert!(buf.as_chunks::<4>().0.iter().any(|p| p[2] > 200));
+        draw_arrow_bgra(&mut buf, (40, 40), (2, 20), (35, 20), 2, 0x3B82F6);
+        assert!(buf.as_chunks::<4>().0.iter().any(|p| p[0] > 200));
+        draw_rect_outline_bgra(&mut buf, (40, 40), [4, 4, 30, 30], 2, 0x22C55E);
+        assert!(buf.as_chunks::<4>().0.iter().any(|p| p[1] == 0xC5));
+        draw_ellipse_outline_bgra(&mut buf, (40, 40), [5, 5, 35, 35], 2, 0xFFFFFF);
+        draw_highlight_rect_bgra(&mut buf, (40, 40), [10, 10, 20, 20], 0xEF4444, 100);
+        let mut empty = Vec::new();
+        draw_arrow_bgra(&mut empty, (0, 0), (0, 0), (10, 10), 2, 0xEF4444);
+        // Extreme coordinates and huge stroke must clamp cleanly without overflow or panic.
+        draw_line_bgra(
+            &mut buf,
+            (40, 40),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+            i32::MAX,
+            0xFFFFFF,
+            255,
         );
     }
 }

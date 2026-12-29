@@ -9,6 +9,331 @@ const AT_SUGGESTIONS: &[&str] = &[
     "@text", "@color", "@table",
 ];
 
+/// Maps IPC `WireClipKind` onto the single canonical `clipvaz_core::ClipKind`.
+pub(crate) fn wire_to_core_kind(kind: WireClipKind) -> clipvaz_core::ClipKind {
+    match kind {
+        WireClipKind::Text => clipvaz_core::ClipKind::Text,
+        WireClipKind::RichText => clipvaz_core::ClipKind::RichText,
+        WireClipKind::Image => clipvaz_core::ClipKind::Image,
+        WireClipKind::FileList => clipvaz_core::ClipKind::FileList,
+        WireClipKind::Table => clipvaz_core::ClipKind::Table,
+    }
+}
+
+/// Runs the single canonical `clipvaz_core::type_registry::analyze_clip` pass for a summary row.
+pub(crate) fn analyze_summary_item(
+    item: &ClipSummaryDto,
+) -> clipvaz_core::type_registry::ResolvedClipAnalysis {
+    use clipvaz_core::type_registry::{ClassifyInput, RawContainer, analyze_clip};
+    let container = match item.kind {
+        WireClipKind::Text | WireClipKind::Table => RawContainer::Text,
+        WireClipKind::RichText => RawContainer::RichHtml,
+        WireClipKind::Image => RawContainer::BitmapImage,
+        WireClipKind::FileList => RawContainer::FileDrop,
+    };
+    let input = ClassifyInput {
+        container: Some(container),
+        text: &item.preview,
+        file_path: (item.kind == WireClipKind::FileList).then_some(item.preview.as_str()),
+        byte_len: item.preview.len() as u64,
+        is_sensitive: item.is_sensitive,
+        ..Default::default()
+    };
+    let mut a = analyze_clip(&input);
+    if item.kind == WireClipKind::Table {
+        a.is_table = true;
+    }
+    if let Some(raw_hint) = item.semantic_hint.as_deref()
+        && let Some(hint) = clipvaz_core::type_registry::decode_semantic_hint(raw_hint)
+    {
+        clipvaz_core::type_registry::apply_semantic_hint(&mut a, &hint);
+    }
+    a
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowAnalysisKey {
+    kind: WireClipKind,
+    latest_ms: i64,
+    is_sensitive: bool,
+    preview_len: usize,
+    preview_hash: u64,
+    preview: String,
+    semantic_hint: Option<String>,
+    tz_offset_mins: i32,
+    tz_label: String,
+    finance_region: clipvaz_core::finance_tools::FinanceRegion,
+    unit_ctx_key: (i32, i32),
+    now_min_bucket: i64,
+}
+
+/// Environment context affecting derived row subline formatting (cached per minute/region/TZ).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowDisplayEnv<'a> {
+    pub local_tz_offset_mins: i32,
+    pub local_tz_label: &'a str,
+    pub finance_region: clipvaz_core::finance_tools::FinanceRegion,
+    pub unit_ctx: clipvaz_core::unit_engine::UnitContext,
+    pub now_ms: i64,
+}
+
+/// Precomputed row analysis & formatted sublines cached so `WM_PAINT` performs zero parsing.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRowDisplay {
+    pub analysis: clipvaz_core::type_registry::ResolvedClipAnalysis,
+    pub kind_tag: &'static str,
+    pub math_answer: Option<String>,
+    pub has_num_stats: bool,
+    pub num_stats_text: Option<String>,
+    pub tz_conv: Option<String>,
+    pub csv_dims: Option<(usize, usize)>,
+    pub jwt_sub: Option<String>,
+    pub cron_sub: Option<String>,
+    pub ar_sub: Option<String>,
+    pub ts_cross_sub: Option<String>,
+    pub dirty_sum_text: Option<String>,
+    pub fin_words_sub: Option<String>,
+    pub unit_sub: Option<String>,
+}
+
+fn build_row_display(item: &ClipSummaryDto, env: RowDisplayEnv<'_>) -> CachedRowDisplay {
+    let analysis = analyze_summary_item(item);
+    let hint = item
+        .semantic_hint
+        .as_deref()
+        .and_then(clipvaz_core::type_registry::decode_semantic_hint);
+    let is_file = item.kind == WireClipKind::FileList;
+    if item.is_sensitive || hint.is_some_and(|h| h.is_oversized) {
+        return CachedRowDisplay {
+            analysis,
+            kind_tag: if item.is_sensitive {
+                "Sensitive"
+            } else {
+                "Oversized"
+            },
+            math_answer: None,
+            has_num_stats: false,
+            num_stats_text: None,
+            tz_conv: None,
+            csv_dims: None,
+            jwt_sub: None,
+            cron_sub: None,
+            ar_sub: None,
+            ts_cross_sub: None,
+            dirty_sum_text: None,
+            fin_words_sub: None,
+            unit_sub: None,
+        };
+    }
+    let math_answer = if analysis.is_number_or_finance && !is_file {
+        clipvaz_core::rich_preview::evaluate_math_preview(&item.preview)
+    } else {
+        None
+    };
+    let num_stats = if analysis.is_number_or_finance && !is_file && math_answer.is_none() {
+        clipvaz_core::role_tools::compute_number_list_stats(&item.preview)
+    } else {
+        None
+    };
+    let num_stats_text = num_stats.as_ref().map(|st| {
+        let sum_s = clipvaz_core::role_tools::format_stat_number(st.sum);
+        let avg_s = clipvaz_core::role_tools::format_stat_number(st.avg);
+        format!("Sum: {sum_s} · Avg: {avg_s} · {} nums", st.count)
+    });
+    let tz_conv = if !is_file && math_answer.is_none() && num_stats.is_none() {
+        clipvaz_core::mini_tools::detect_timezone_conversion(
+            &item.preview,
+            env.local_tz_offset_mins,
+            env.local_tz_label,
+        )
+    } else {
+        None
+    };
+    let csv_dims = if analysis.is_table && !is_file {
+        clipvaz_core::rich_preview::csv_dimensions(&item.preview)
+    } else {
+        None
+    };
+    let kind_tag = match item.kind {
+        WireClipKind::FileList => clipvaz_core::file_list::classify_file_badge(&item.preview),
+        WireClipKind::Table => "Table",
+        WireClipKind::Image => "Image",
+        WireClipKind::Text | WireClipKind::RichText => hint.map(|h| h.badge).unwrap_or_else(|| {
+            clipvaz_core::rich_preview::badge_from_analysis(&item.preview, &analysis)
+        }),
+    };
+    let jwt_sub =
+        clipvaz_core::context_tools::jwt_expiry_subtext(&item.preview, env.now_ms / 1_000);
+    let cron_sub = if jwt_sub.is_none() && !is_file {
+        clipvaz_core::rich_preview::explain_cron_expr(&item.preview)
+    } else {
+        None
+    };
+    let ar_sub = if jwt_sub.is_none() && cron_sub.is_none() && !is_file {
+        clipvaz_core::context_tools::detect_aspect_ratio(&item.preview).map(|a| a.subtext())
+    } else {
+        None
+    };
+    let ts_cross_sub = if jwt_sub.is_none() && cron_sub.is_none() && ar_sub.is_none() && !is_file {
+        clipvaz_core::context_tools::ulid_to_iso_utc(&item.preview)
+            .map(|iso| format!("ID Date · {iso}"))
+            .or_else(|| {
+                clipvaz_core::context_tools::iso_to_unix_secs(&item.preview)
+                    .map(|u| format!("Timestamp: {u}"))
+            })
+    } else {
+        None
+    };
+    let dirty_sum_text = if num_stats.is_none() && !is_file {
+        clipvaz_core::finance_tools::quick_sum_dirty_text(&item.preview).map(|ds| {
+            let tot = if ds.has_rp {
+                format!(
+                    "Rp {}",
+                    clipvaz_core::finance_tools::format_grouped_number(ds.total, true)
+                )
+            } else {
+                env.finance_region.format_money(ds.total)
+            };
+            format!("Total: {tot} ({} items)", ds.count)
+        })
+    } else {
+        None
+    };
+    let fin_words_sub = if jwt_sub.is_none()
+        && cron_sub.is_none()
+        && ar_sub.is_none()
+        && ts_cross_sub.is_none()
+        && math_answer.is_none()
+        && tz_conv.is_none()
+        && num_stats.is_none()
+        && dirty_sum_text.is_none()
+        && !is_file
+        && clipvaz_core::finance_tools::is_financial_number(&item.preview)
+    {
+        clipvaz_core::finance_tools::format_terbilang_for_region(&item.preview, env.finance_region)
+            .ok()
+    } else {
+        None
+    };
+    let unit_sub = if jwt_sub.is_none()
+        && cron_sub.is_none()
+        && ar_sub.is_none()
+        && ts_cross_sub.is_none()
+        && math_answer.is_none()
+        && tz_conv.is_none()
+        && num_stats.is_none()
+        && dirty_sum_text.is_none()
+        && fin_words_sub.is_none()
+        && !is_file
+        && analysis.color_rgb.is_none()
+        && analysis.smart_kind != Some(clipvaz_core::smart_content::SmartKind::Url)
+    {
+        let trimmed_p = item.preview.trim();
+        let is_plain_int = !trimmed_p.is_empty() && trimmed_p.bytes().all(|b| b.is_ascii_digit());
+        if is_plain_int {
+            None
+        } else {
+            clipvaz_core::unit_engine::resolve_standalone_conversion(trimmed_p, env.unit_ctx)
+                .map(|b| b.inline_subtext)
+        }
+    } else {
+        None
+    };
+    CachedRowDisplay {
+        analysis,
+        kind_tag,
+        math_answer,
+        has_num_stats: num_stats.is_some(),
+        num_stats_text,
+        tz_conv,
+        csv_dims,
+        jwt_sub,
+        cron_sub,
+        ar_sub,
+        ts_cross_sub,
+        dirty_sum_text,
+        fin_words_sub,
+        unit_sub,
+    }
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Bounded per-clip cache of `CachedRowDisplay` so `WM_PAINT` does zero re-parsing or string alloc.
+#[derive(Default)]
+pub(crate) struct RowAnalysisCache {
+    entries: std::collections::HashMap<u64, (RowAnalysisKey, std::rc::Rc<CachedRowDisplay>)>,
+}
+
+const MAX_ROW_ANALYSIS_CACHE: usize = 2_048;
+
+impl RowAnalysisCache {
+    pub(crate) fn get_or_build(
+        &mut self,
+        item: &ClipSummaryDto,
+        env: RowDisplayEnv<'_>,
+    ) -> std::rc::Rc<CachedRowDisplay> {
+        let key = RowAnalysisKey {
+            kind: item.kind,
+            latest_ms: item.latest_ms,
+            is_sensitive: item.is_sensitive,
+            preview_len: item.preview.len(),
+            preview_hash: fnv1a_hash(&item.preview),
+            preview: item.preview.clone(),
+            semantic_hint: item.semantic_hint.clone(),
+            tz_offset_mins: env.local_tz_offset_mins,
+            tz_label: env.local_tz_label.to_owned(),
+            finance_region: env.finance_region,
+            unit_ctx_key: (
+                env.unit_ctx.root_px.round() as i32,
+                env.unit_ctx.dpi.round() as i32,
+            ),
+            now_min_bucket: env.now_ms / 60_000,
+        };
+        if let Some((cached_key, cached)) = self.entries.get(&item.id)
+            && *cached_key == key
+        {
+            return std::rc::Rc::clone(cached);
+        }
+        if self.entries.len() >= MAX_ROW_ANALYSIS_CACHE {
+            self.entries.clear();
+        }
+        let built = std::rc::Rc::new(build_row_display(item, env));
+        self.entries
+            .insert(item.id, (key, std::rc::Rc::clone(&built)));
+        built
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_or_analyze(
+        &mut self,
+        item: &ClipSummaryDto,
+    ) -> clipvaz_core::type_registry::ResolvedClipAnalysis {
+        self.get_or_build(
+            item,
+            RowDisplayEnv {
+                local_tz_offset_mins: 0,
+                local_tz_label: "UTC",
+                finance_region: clipvaz_core::finance_tools::FinanceRegion::default(),
+                unit_ctx: clipvaz_core::unit_engine::UnitContext::default(),
+                now_ms: 0,
+            },
+        )
+        .analysis
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Content-type filter triggered by category pills or `#text`/`#img`/`#url`/`#code`/`#file`/`#doc`/`#color`/`#table`/`#num`/`#contact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClipKindFilter {
@@ -80,6 +405,16 @@ impl ClipKindFilter {
 
     /// Evaluates whether a clip matches this content category.
     pub fn matches_item(self, item: &ClipSummaryDto) -> bool {
+        let analysis = analyze_summary_item(item);
+        self.matches_with_analysis(item, &analysis)
+    }
+
+    /// Evaluates category membership using an already-computed `ResolvedClipAnalysis`.
+    pub fn matches_with_analysis(
+        self,
+        item: &ClipSummaryDto,
+        analysis: &clipvaz_core::type_registry::ResolvedClipAnalysis,
+    ) -> bool {
         match self {
             Self::Text => matches!(item.kind, WireClipKind::Text | WireClipKind::RichText),
             Self::Image => {
@@ -96,45 +431,15 @@ impl ClipKindFilter {
             }
             Self::Url => {
                 !item.is_sensitive
-                    && clipvaz_core::smart_content::detect_smart_kind(&item.preview)
-                        == Some(clipvaz_core::smart_content::SmartKind::Url)
+                    && analysis.smart_kind == Some(clipvaz_core::smart_content::SmartKind::Url)
             }
-            Self::Code => {
-                !item.is_sensitive
-                    && clipvaz_core::code_highlight::detect_code_language(&item.preview, None)
-                        .is_some()
-            }
-            Self::Color => {
-                !item.is_sensitive
-                    && matches!(
-                        clipvaz_core::smart_content::detect_smart_kind(&item.preview),
-                        Some(clipvaz_core::smart_content::SmartKind::HexColor(_))
-                    )
-            }
+            Self::Code => !item.is_sensitive && analysis.code_lang.is_some(),
+            Self::Color => !item.is_sensitive && analysis.is_color,
             Self::Table => {
-                item.kind == WireClipKind::Table
-                    || (!item.is_sensitive
-                        && clipvaz_core::rich_table::detect_tsv_table(&item.preview).is_some())
+                item.kind == WireClipKind::Table || (!item.is_sensitive && analysis.is_table)
             }
-            Self::Numbers => {
-                !item.is_sensitive
-                    && (clipvaz_core::finance_tools::is_financial_number(&item.preview)
-                        || clipvaz_core::rich_preview::evaluate_math_preview(&item.preview)
-                            .is_some()
-                        || clipvaz_core::finance_tools::quick_sum_dirty_text(&item.preview)
-                            .is_some())
-            }
-            Self::Contacts => {
-                !item.is_sensitive
-                    && (clipvaz_core::smart_content::detect_smart_kind(&item.preview)
-                        == Some(clipvaz_core::smart_content::SmartKind::Email)
-                        || (!item.preview.contains('\n')
-                            && item.preview.len() <= 24
-                            && clipvaz_core::role_tools::extract_and_normalize_phones_wa(
-                                &item.preview,
-                            )
-                            .is_ok()))
-            }
+            Self::Numbers => !item.is_sensitive && analysis.is_number_or_finance,
+            Self::Contacts => !item.is_sensitive && analysis.is_contact,
         }
     }
 }
@@ -163,34 +468,35 @@ impl CategoryCounts {
             ..Self::default()
         };
         for item in items {
-            if ClipKindFilter::Text.matches_item(item) {
+            let a = analyze_summary_item(item);
+            if ClipKindFilter::Text.matches_with_analysis(item, &a) {
                 c.text += 1;
             }
-            if ClipKindFilter::Image.matches_item(item) {
+            if ClipKindFilter::Image.matches_with_analysis(item, &a) {
                 c.image += 1;
             }
-            if ClipKindFilter::Url.matches_item(item) {
+            if ClipKindFilter::Url.matches_with_analysis(item, &a) {
                 c.url += 1;
             }
-            if ClipKindFilter::Code.matches_item(item) {
+            if ClipKindFilter::Code.matches_with_analysis(item, &a) {
                 c.code += 1;
             }
-            if ClipKindFilter::File.matches_item(item) {
+            if ClipKindFilter::File.matches_with_analysis(item, &a) {
                 c.file += 1;
             }
-            if ClipKindFilter::Docs.matches_item(item) {
+            if ClipKindFilter::Docs.matches_with_analysis(item, &a) {
                 c.docs += 1;
             }
-            if ClipKindFilter::Color.matches_item(item) {
+            if ClipKindFilter::Color.matches_with_analysis(item, &a) {
                 c.color += 1;
             }
-            if ClipKindFilter::Table.matches_item(item) {
+            if ClipKindFilter::Table.matches_with_analysis(item, &a) {
                 c.table += 1;
             }
-            if ClipKindFilter::Numbers.matches_item(item) {
+            if ClipKindFilter::Numbers.matches_with_analysis(item, &a) {
                 c.numbers += 1;
             }
-            if ClipKindFilter::Contacts.matches_item(item) {
+            if ClipKindFilter::Contacts.matches_with_analysis(item, &a) {
                 c.contacts += 1;
             }
         }
@@ -695,7 +1001,9 @@ pub enum PopupStatus {
     Ready,
     EmptyHistory,
     NoMatches,
+    Connecting,
     Disconnected,
+    ProtocolMismatch,
     Error(String),
 }
 
@@ -1044,6 +1352,24 @@ impl PopupState {
         self.status = PopupStatus::Disconnected;
     }
 
+    /// Marks the UI actively connecting/starting the background daemon.
+    pub fn mark_connecting(&mut self) {
+        self.items.clear();
+        self.selected_id = None;
+        self.hover_id = None;
+        self.scroll_offset = 0;
+        self.status = PopupStatus::Connecting;
+    }
+
+    /// Marks an IPC protocol version mismatch between UI and running daemon.
+    pub fn mark_protocol_mismatch(&mut self) {
+        self.items.clear();
+        self.selected_id = None;
+        self.hover_id = None;
+        self.scroll_offset = 0;
+        self.status = PopupStatus::ProtocolMismatch;
+    }
+
     /// Moves selection up (`delta = -1`) or down (`delta = 1`) and keeps it in view.
     pub fn move_selection(&mut self, delta: isize, visible_rows: usize) {
         if self.items.is_empty() {
@@ -1068,12 +1394,26 @@ impl PopupState {
 
     /// Formats a UTC epoch millisecond timestamp as a quiet relative age string.
     pub fn format_relative_age(captured_ms: i64, now_ms: i64) -> String {
+        Self::format_relative_age_localized(captured_ms, now_ms, false)
+    }
+
+    /// Formats a UTC epoch millisecond timestamp as a localized relative age string.
+    pub fn format_relative_age_localized(captured_ms: i64, now_ms: i64, is_id: bool) -> String {
         let diff_secs = (now_ms.saturating_sub(captured_ms)).max(0) / 1_000;
-        match diff_secs {
-            0..=59 => "just now".to_owned(),
-            60..=3_599 => format!("{}m ago", diff_secs / 60),
-            3_600..=86_399 => format!("{}h ago", diff_secs / 3_600),
-            _ => format!("{}d ago", diff_secs / 86_400),
+        if is_id {
+            match diff_secs {
+                0..=59 => "baru saja".to_owned(),
+                60..=3_599 => format!("{}m lalu", diff_secs / 60),
+                3_600..=86_399 => format!("{}j lalu", diff_secs / 3_600),
+                _ => format!("{}h lalu", diff_secs / 86_400),
+            }
+        } else {
+            match diff_secs {
+                0..=59 => "just now".to_owned(),
+                60..=3_599 => format!("{}m ago", diff_secs / 60),
+                3_600..=86_399 => format!("{}h ago", diff_secs / 3_600),
+                _ => format!("{}d ago", diff_secs / 86_400),
+            }
         }
     }
 
@@ -1086,6 +1426,13 @@ impl PopupState {
     /// Returns a concise English empty/recovery message for the main list area.
     pub fn status_message(&self) -> String {
         match &self.status {
+            PopupStatus::Connecting => {
+                "Starting Clipvaz background service…\nConnecting automatically.".to_owned()
+            }
+            PopupStatus::ProtocolMismatch => {
+                "Clipvaz UI and background service versions don't match.\nRestart Clipvaz to apply the update."
+                    .to_owned()
+            }
             PopupStatus::Disconnected => {
                 "Clipvaz background service isn't running.\nClick Reconnect to restart it automatically."
                     .to_owned()
@@ -1118,6 +1465,8 @@ impl PopupState {
     /// Returns a compact single-line footer hint (never duplicates the empty state).
     pub fn footer_hint(&self) -> String {
         match &self.status {
+            PopupStatus::Connecting => "Starting… · Esc close".to_owned(),
+            PopupStatus::ProtocolMismatch => "Restart required · Esc close".to_owned(),
             PopupStatus::Disconnected => "Disconnected · F5 reconnect · Esc close".to_owned(),
             PopupStatus::Error(_) => "F5 retry · Esc close".to_owned(),
             PopupStatus::EmptyHistory => match self.capture {
@@ -1241,6 +1590,7 @@ mod tests {
             note: None,
             workspace_id: String::new(),
             is_global: false,
+            semantic_hint: None,
         }
     }
 
@@ -1323,6 +1673,22 @@ mod tests {
         assert_eq!(PopupState::format_relative_age(0, 180_000), "3m ago");
         assert_eq!(PopupState::format_relative_age(0, 7_200_000), "2h ago");
         assert_eq!(PopupState::format_relative_age(0, 172_800_000), "2d ago");
+        assert_eq!(
+            PopupState::format_relative_age_localized(10_000, 35_000, true),
+            "baru saja"
+        );
+        assert_eq!(
+            PopupState::format_relative_age_localized(0, 180_000, true),
+            "3m lalu"
+        );
+        assert_eq!(
+            PopupState::format_relative_age_localized(0, 7_200_000, true),
+            "2j lalu"
+        );
+        assert_eq!(
+            PopupState::format_relative_age_localized(0, 172_800_000, true),
+            "2h lalu"
+        );
     }
 
     #[test]
@@ -1747,6 +2113,7 @@ mod category_filter_tests {
             latest_ms: 1_700_000_000_000 + id as i64,
             workspace_id: String::new(),
             is_global: false,
+            semantic_hint: None,
         }
     }
 
@@ -1836,6 +2203,36 @@ mod category_filter_tests {
         assert!(!ClipKindFilter::Url.matches_item(&items[10]));
         assert!(!ClipKindFilter::Contacts.matches_item(&items[8]));
         assert!(ClipKindFilter::Contacts.matches_item(&items[9]));
+        // Unified classifier matches CSS colors, CSV tables, and international phone numbers.
+        assert!(ClipKindFilter::Color.matches_item(&mk(
+            20,
+            WireClipKind::Text,
+            "rgb(59, 130, 246)"
+        )));
+        assert!(ClipKindFilter::Color.matches_item(&mk(
+            21,
+            WireClipKind::Text,
+            "oklch(0.62 0.19 259)"
+        )));
+        assert!(ClipKindFilter::Table.matches_item(&mk(
+            22,
+            WireClipKind::Text,
+            "a,b,c\n1,2,3\n4,5,6"
+        )));
+        assert!(ClipKindFilter::Contacts.matches_item(&mk(
+            23,
+            WireClipKind::Text,
+            "+1 (415) 555-0199"
+        )));
+        // RowAnalysisCache invalidates on content AND kind mutation.
+        let mut cache = RowAnalysisCache::default();
+        let mut row = mk(30, WireClipKind::Text, "#3b82f6");
+        assert!(cache.get_or_analyze(&row).is_color);
+        row.preview = "plain text".to_owned();
+        assert!(!cache.get_or_analyze(&row).is_color);
+        assert!(!cache.get_or_analyze(&row).is_table);
+        row.kind = WireClipKind::Table;
+        assert!(cache.get_or_analyze(&row).is_table);
     }
 
     #[test]
@@ -1848,5 +2245,50 @@ mod category_filter_tests {
             PlaceholderAnimator::unfocused_text(true),
             "Tekan Space untuk cari / perintah"
         );
+    }
+
+    #[test]
+    fn popup_status_distinguishes_connecting_mismatch_and_disconnected() {
+        let mut s = PopupState::default();
+        s.mark_connecting();
+        assert_eq!(s.status, PopupStatus::Connecting);
+        assert!(s.status_message().contains("Starting Clipvaz"));
+        assert!(s.footer_hint().contains("Starting"));
+
+        s.mark_protocol_mismatch();
+        assert_eq!(s.status, PopupStatus::ProtocolMismatch);
+        assert!(s.status_message().contains("versions don't match"));
+        assert!(s.footer_hint().contains("Restart required"));
+
+        s.mark_disconnected();
+        assert_eq!(s.status, PopupStatus::Disconnected);
+        assert!(s.status_message().contains("isn't running"));
+        assert!(s.footer_hint().contains("Disconnected"));
+    }
+
+    #[test]
+    fn semantic_hint_overrides_truncated_preview_and_rejects_malformed() {
+        let trunc_json = format!("{{\"items\":[{}", "\"abcdefghij\",".repeat(15));
+        let mut row = mk(91, WireClipKind::Text, &trunc_json);
+        let env = RowDisplayEnv {
+            local_tz_offset_mins: 0,
+            local_tz_label: "UTC",
+            finance_region: clipvaz_core::finance_tools::FinanceRegion::default(),
+            unit_ctx: clipvaz_core::unit_engine::UnitContext::default(),
+            now_ms: 1_700_000_000_000,
+        };
+        let mut cache = RowAnalysisCache::default();
+        assert_eq!(cache.get_or_build(&row, env).kind_tag, "Plain Text");
+
+        row.semantic_hint = Some("|JSON".to_owned());
+        assert_eq!(cache.get_or_build(&row, env).kind_tag, "JSON");
+
+        row.semantic_hint = Some("o|Oversized".to_owned());
+        let big = cache.get_or_build(&row, env);
+        assert_eq!(big.kind_tag, "Oversized");
+        assert!(big.math_answer.is_none());
+
+        row.semantic_hint = Some("bad!".to_owned());
+        assert_eq!(cache.get_or_build(&row, env).kind_tag, "Plain Text");
     }
 }

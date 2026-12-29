@@ -43,6 +43,7 @@ const TRAY_CLASS_NAME: *const u16 = w!("ClipvazTrayHostV1");
 const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 20;
 const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
 const WM_APP_TRAY_FALLBACK_MENU: u32 = WM_APP + 22;
+const WM_APP_TRAY_UPDATE_AVAILABLE: u32 = WM_APP + 23;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -397,6 +398,14 @@ pub fn notify_refresh() {
     }
 }
 
+/// Posts a tray balloon wakeup event (pending version lives on `DaemonState.updater`).
+pub fn notify_update_available_event() {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe { PostMessageW(raw as HWND, WM_APP_TRAY_UPDATE_AVAILABLE, 0, 0) };
+    }
+}
+
 /// Active tray thread handle that guarantees `NIM_DELETE` cleanup on drop.
 pub struct TrayService {
     hwnd: usize,
@@ -441,20 +450,216 @@ impl Drop for OwnedEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallbackSlot {
+    seq: u64,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayEvent {
+    LeftClick {
+        now: Instant,
+    },
+    RightClick {
+        x: i32,
+        y: i32,
+        now: Instant,
+    },
+    MenuLaunchResolved {
+        seq: u64,
+        x: i32,
+        y: i32,
+        outcome: crate::capture::TrayMenuLaunch,
+    },
+    AckTimeout {
+        seq: u64,
+        x: i32,
+        y: i32,
+    },
+    IconResult {
+        added: bool,
+    },
+    TaskbarCreated,
+    RetryTimer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayEffect {
+    SpawnUiOpen,
+    StartAckWaiter {
+        seq: u64,
+        x: i32,
+        y: i32,
+        timeout_ms: u32,
+    },
+    LogUiFailure {
+        code: u32,
+    },
+    ShowWarningBalloon {
+        key: &'static str,
+        title: &'static str,
+        body: &'static str,
+    },
+    ShowFallback {
+        x: i32,
+        y: i32,
+    },
+    ScheduleRetry {
+        delay_ms: u32,
+    },
+    KillRetry,
+    RefreshIcon,
+}
+
+/// Pure coordinator owning tray transition ordering, cooldowns, retry backoff,
+/// and ack-race invalidation so every path is unit-testable without Explorer.
+struct TrayController {
+    icon_added: bool,
+    retry_idx: usize,
+    menu_seq: u64,
+    left_cd: ClickCooldown,
+    right_cd: ClickCooldown,
+    pending_fallback: Option<FallbackSlot>,
+}
+
+impl TrayController {
+    fn new() -> Self {
+        Self {
+            icon_added: false,
+            retry_idx: 0,
+            menu_seq: 0,
+            left_cd: ClickCooldown::new(LEFT_CLICK_DEBOUNCE_MS),
+            right_cd: ClickCooldown::new(RIGHT_CLICK_COALESCE_MS),
+            pending_fallback: None,
+        }
+    }
+
+    fn next_menu_seq(&mut self) -> u64 {
+        self.menu_seq = self.menu_seq.wrapping_add(1);
+        self.pending_fallback = None;
+        self.menu_seq
+    }
+
+    fn handle(&mut self, event: TrayEvent) -> Vec<TrayEffect> {
+        let mut out = Vec::new();
+        match event {
+            TrayEvent::LeftClick { now } => {
+                if self.left_cd.allow(now) {
+                    out.push(TrayEffect::SpawnUiOpen);
+                }
+            }
+            TrayEvent::RightClick { x, y, now } => {
+                if !self.right_cd.allow(now) {
+                    return out;
+                }
+                let seq = self.next_menu_seq();
+                self.pending_fallback = Some(FallbackSlot { seq, x, y });
+                out.push(TrayEffect::StartAckWaiter {
+                    seq,
+                    x,
+                    y,
+                    timeout_ms: 0,
+                });
+            }
+            TrayEvent::MenuLaunchResolved { seq, x, y, outcome } => {
+                if seq != self.menu_seq {
+                    return out;
+                }
+                match outcome {
+                    crate::capture::TrayMenuLaunch::WarmWoken => {
+                        out.push(TrayEffect::StartAckWaiter {
+                            seq,
+                            x,
+                            y,
+                            timeout_ms: UI_ACK_WARM_TIMEOUT_MS,
+                        });
+                    }
+                    crate::capture::TrayMenuLaunch::ColdSpawned => {
+                        out.push(TrayEffect::StartAckWaiter {
+                            seq,
+                            x,
+                            y,
+                            timeout_ms: UI_ACK_COLD_TIMEOUT_MS,
+                        });
+                    }
+                    crate::capture::TrayMenuLaunch::Failed => {
+                        self.pending_fallback = None;
+                        let _ = self.next_menu_seq();
+                        out.push(TrayEffect::LogUiFailure { code: 1 });
+                        out.push(TrayEffect::ShowWarningBalloon {
+                            key: "ui_unavailable",
+                            title: "Clipvaz UI unavailable",
+                            body: "Could not open the Clipvaz menu. Opened recovery menu.",
+                        });
+                        out.push(TrayEffect::ShowFallback { x, y });
+                    }
+                }
+            }
+            TrayEvent::AckTimeout { seq, x, y } => {
+                if seq != self.menu_seq {
+                    return out;
+                }
+                let exact = self
+                    .pending_fallback
+                    .take()
+                    .filter(|slot| slot.seq == seq)
+                    .map(|slot| (slot.x, slot.y))
+                    .unwrap_or((x, y));
+                let _ = self.next_menu_seq();
+                out.push(TrayEffect::LogUiFailure { code: 2 });
+                out.push(TrayEffect::ShowWarningBalloon {
+                    key: "ui_timeout",
+                    title: "Clipvaz UI did not respond",
+                    body: "Opened recovery menu so you can pause or quit safely.",
+                });
+                out.push(TrayEffect::ShowFallback {
+                    x: exact.0,
+                    y: exact.1,
+                });
+            }
+            TrayEvent::IconResult { added } => {
+                if added {
+                    self.icon_added = true;
+                    self.retry_idx = 0;
+                    out.push(TrayEffect::KillRetry);
+                } else if !self.icon_added {
+                    if let Some(&delay_ms) = NIM_ADD_RETRY_DELAYS_MS.get(self.retry_idx) {
+                        self.retry_idx += 1;
+                        out.push(TrayEffect::ScheduleRetry {
+                            delay_ms: delay_ms as u32,
+                        });
+                    } else {
+                        out.push(TrayEffect::KillRetry);
+                    }
+                }
+            }
+            TrayEvent::TaskbarCreated => {
+                self.icon_added = false;
+                self.retry_idx = 0;
+                out.push(TrayEffect::RefreshIcon);
+            }
+            TrayEvent::RetryTimer => {
+                if !self.icon_added {
+                    out.push(TrayEffect::RefreshIcon);
+                }
+            }
+        }
+        out
+    }
+}
+
 struct TrayCtx {
     hwnd: HWND,
     state: Arc<DaemonState>,
     instance_key: String,
     uid: u32,
     taskbar_created_msg: u32,
-    icon_added: bool,
     current_icon: HICON,
-    retry_idx: usize,
-    left_cd: ClickCooldown,
-    right_cd: ClickCooldown,
+    controller: TrayController,
     balloon_limiter: BalloonLimiter,
     menu_gen: Arc<AtomicU64>,
-    pending_fallback_pt: Option<(i32, i32)>,
 }
 
 impl Drop for TrayCtx {
@@ -628,16 +833,19 @@ impl TrayCtx {
             new_icon
         };
         nid.szTip = encode_fixed::<128>(&tip);
-        let ok = if self.icon_added {
+        let ok = if self.controller.icon_added {
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
         } else {
             let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
             if added {
                 nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) };
-                self.icon_added = true;
-                self.retry_idx = 0;
-                unsafe { KillTimer(self.hwnd, TRAY_RETRY_TIMER_ID) };
+                for eff in self
+                    .controller
+                    .handle(TrayEvent::IconResult { added: true })
+                {
+                    self.run_effect(eff);
+                }
                 self.maybe_show_intro_balloon();
             }
             added
@@ -648,25 +856,21 @@ impl TrayCtx {
             }
             self.current_icon = new_icon;
         }
-        if !ok && !self.icon_added {
-            self.schedule_retry();
-        }
-    }
-
-    fn schedule_retry(&mut self) {
-        if let Some(&delay_ms) = NIM_ADD_RETRY_DELAYS_MS.get(self.retry_idx) {
-            self.retry_idx += 1;
-            unsafe { SetTimer(self.hwnd, TRAY_RETRY_TIMER_ID, delay_ms as u32, None) };
-        } else {
-            unsafe { KillTimer(self.hwnd, TRAY_RETRY_TIMER_ID) };
+        if !ok && !self.controller.icon_added {
+            for eff in self
+                .controller
+                .handle(TrayEvent::IconResult { added: false })
+            {
+                self.run_effect(eff);
+            }
         }
     }
 
     fn delete_icon(&mut self) {
-        if self.icon_added {
+        if self.controller.icon_added {
             let nid = self.base_nid();
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
-            self.icon_added = false;
+            self.controller.icon_added = false;
         }
     }
 
@@ -697,83 +901,126 @@ impl TrayCtx {
                 format!("Press {shortcut} anytime to open history."),
             )
         };
-        let mut nid = self.base_nid();
-        nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO;
-        nid.szInfoTitle = encode_fixed::<64>(title);
-        nid.szInfo = encode_fixed::<256>(&body);
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        self.send_balloon(NIIF_INFO, title, &body);
     }
 
-    fn show_warning_balloon(&mut self, token: &'static str, title: &str, body: &str) {
-        if !self.icon_added || !self.balloon_limiter.allow(token, Instant::now()) {
-            return;
-        }
+    fn send_balloon(&self, info_flags: u32, title: &str, body: &str) {
         let mut nid = self.base_nid();
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_WARNING;
+        nid.dwInfoFlags = info_flags;
         nid.szInfoTitle = encode_fixed::<64>(title);
         nid.szInfo = encode_fixed::<256>(body);
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
-    fn open_menu_or_fallback(&mut self, x: i32, y: i32) {
-        if !self.right_cd.allow(Instant::now()) {
+    fn show_info_balloon(&mut self, token: &'static str, title: &str, body: &str) -> bool {
+        if !self.controller.icon_added || !self.balloon_limiter.allow(token, Instant::now()) {
+            return false;
+        }
+        self.send_balloon(NIIF_INFO, title, body);
+        true
+    }
+
+    fn show_warning_balloon(&mut self, token: &'static str, title: &str, body: &str) {
+        if !self.controller.icon_added || !self.balloon_limiter.allow(token, Instant::now()) {
             return;
         }
-        let menu_seq = self.menu_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let ack_ev = clipvaz_protocol::tray_ack_event_name(&self.instance_key)
-            .ok()
-            .and_then(|name| {
-                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                let h = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
-                if h.is_null() {
-                    None
-                } else {
-                    Some(OwnedEvent(h as isize))
-                }
-            });
-        let launch = crate::capture::spawn_ui_tray_menu(&self.instance_key, x, y);
-        let timeout_ms = match launch {
-            crate::capture::TrayMenuLaunch::WarmWoken => UI_ACK_WARM_TIMEOUT_MS,
-            crate::capture::TrayMenuLaunch::ColdSpawned => UI_ACK_COLD_TIMEOUT_MS,
-            crate::capture::TrayMenuLaunch::Failed => {
-                self.log_ui_failure(1);
-                self.show_warning_balloon(
-                    "ui_unavailable",
-                    "Clipvaz UI unavailable",
-                    "Could not open the Clipvaz menu. Right-click again for recovery options.",
-                );
-                self.pending_fallback_pt = Some((x, y));
-                unsafe { PostMessageW(self.hwnd, WM_APP_TRAY_FALLBACK_MENU, 0, 0) };
-                return;
+        self.send_balloon(NIIF_WARNING, title, body);
+    }
+
+    fn run_effect(&mut self, effect: TrayEffect) {
+        match effect {
+            TrayEffect::SpawnUiOpen => {
+                crate::capture::spawn_ui_for_instance(&self.instance_key, None);
             }
-        };
-        let Some(ack_owned) = ack_ev else {
-            return;
-        };
-        let tray_hwnd_raw = self.hwnd as isize;
-        let menu_gen = Arc::clone(&self.menu_gen);
-        // Move owned event handle into the waiter thread so `TrayCtx::drop` can never close it mid-wait.
-        let _ = thread::Builder::new()
-            .name("clipvaz-tray-ack".to_owned())
-            .spawn(move || {
-                let _ev = ack_owned;
-                let wait = unsafe { WaitForSingleObject(_ev.0 as _, timeout_ms) };
-                if wait != WAIT_OBJECT_0
-                    && menu_gen.load(Ordering::Acquire) == menu_seq
-                    && TRAY_HWND.load(Ordering::Acquire) == tray_hwnd_raw
-                {
-                    unsafe {
-                        PostMessageW(
-                            tray_hwnd_raw as HWND,
-                            WM_APP_TRAY_FALLBACK_MENU,
-                            x as WPARAM,
-                            y as LPARAM,
-                        );
+            TrayEffect::StartAckWaiter {
+                seq,
+                x,
+                y,
+                timeout_ms,
+            } => {
+                if timeout_ms == 0 {
+                    // Initial right-click trigger: create event, launch UI, then dispatch resolution.
+                    self.menu_gen.store(seq, Ordering::Release);
+                    let ack_ev = clipvaz_protocol::tray_ack_event_name(&self.instance_key)
+                        .ok()
+                        .and_then(|name| {
+                            let wide: Vec<u16> =
+                                name.encode_utf16().chain(std::iter::once(0)).collect();
+                            let h = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
+                            if h.is_null() {
+                                None
+                            } else {
+                                Some(OwnedEvent(h as isize))
+                            }
+                        });
+                    let outcome = crate::capture::spawn_ui_tray_menu(&self.instance_key, x, y);
+                    let effects = self.controller.handle(TrayEvent::MenuLaunchResolved {
+                        seq,
+                        x,
+                        y,
+                        outcome,
+                    });
+                    if outcome == crate::capture::TrayMenuLaunch::Failed {
+                        for eff in effects {
+                            self.run_effect(eff);
+                        }
+                        return;
                     }
+                    let Some(ack_owned) = ack_ev else {
+                        return;
+                    };
+                    let Some(TrayEffect::StartAckWaiter {
+                        timeout_ms: wait_ms,
+                        ..
+                    }) = effects.into_iter().next()
+                    else {
+                        return;
+                    };
+                    let tray_hwnd_raw = self.hwnd as isize;
+                    let menu_gen = Arc::clone(&self.menu_gen);
+                    // Move owned event handle into the waiter thread so `TrayCtx::drop` cannot close it mid-wait.
+                    let _ = thread::Builder::new()
+                        .name("clipvaz-tray-ack".to_owned())
+                        .spawn(move || {
+                            let _ev = ack_owned;
+                            let wait = unsafe { WaitForSingleObject(_ev.0 as _, wait_ms) };
+                            if wait != WAIT_OBJECT_0
+                                && menu_gen.load(Ordering::Acquire) == seq
+                                && TRAY_HWND.load(Ordering::Acquire) == tray_hwnd_raw
+                            {
+                                // Pass `seq` via wparam; exact `(x, y)` lives in `controller.pending_fallback`.
+                                unsafe {
+                                    PostMessageW(
+                                        tray_hwnd_raw as HWND,
+                                        WM_APP_TRAY_FALLBACK_MENU,
+                                        seq as WPARAM,
+                                        0,
+                                    );
+                                }
+                            }
+                        });
                 }
-            });
+            }
+            TrayEffect::LogUiFailure { code } => self.log_ui_failure(code),
+            TrayEffect::ShowWarningBalloon { key, title, body } => {
+                self.show_warning_balloon(key, title, body);
+            }
+            TrayEffect::ShowFallback { x, y } => self.show_fallback_menu(x, y),
+            TrayEffect::ScheduleRetry { delay_ms } => {
+                unsafe { SetTimer(self.hwnd, TRAY_RETRY_TIMER_ID, delay_ms, None) };
+            }
+            TrayEffect::KillRetry => {
+                unsafe { KillTimer(self.hwnd, TRAY_RETRY_TIMER_ID) };
+            }
+            TrayEffect::RefreshIcon => self.add_or_update_icon(),
+        }
+    }
+
+    fn dispatch(&mut self, event: TrayEvent) {
+        for eff in self.controller.handle(event) {
+            self.run_effect(eff);
+        }
     }
 
     fn log_ui_failure(&self, code: u32) {
@@ -829,20 +1076,23 @@ impl TrayCtx {
                     crate::capture::spawn_ui_for_instance(&self.instance_key, None);
                 }
                 FALLBACK_CMD_ENABLE_CAPTURE => {
-                    if let Ok(mut s) = self.state.store.lock() {
-                        let _ = s.set_capture_enabled(true);
+                    if self.state.apply_capture_enabled(true).is_err() {
+                        self.show_warning_balloon(
+                            "fallback_err",
+                            "Could not enable capture",
+                            "Open Clipvaz to retry.",
+                        );
                     }
-                    self.state.capture_enabled.store(true, Ordering::Release);
-                    self.add_or_update_icon();
                 }
                 FALLBACK_CMD_TOGGLE_PAUSE => {
-                    let next = if is_paused {
-                        0
-                    } else {
-                        now_ms.saturating_add(15 * 60 * 1_000)
-                    };
-                    self.state.paused_until_ms.store(next, Ordering::Release);
-                    self.add_or_update_icon();
+                    let secs = if is_paused { 0 } else { 15 * 60 };
+                    if self.state.apply_pause_secs(secs, now_ms).is_err() {
+                        self.show_warning_balloon(
+                            "fallback_err",
+                            "Could not update pause state",
+                            "Open Clipvaz to retry.",
+                        );
+                    }
                 }
                 FALLBACK_CMD_QUIT => {
                     self.delete_icon();
@@ -864,9 +1114,7 @@ unsafe extern "system" fn tray_wnd_proc(
     if Some(msg) == taskbar_msg && msg != 0 {
         TRAY_CTX.with_borrow_mut(|slot| {
             if let Some(ctx) = slot.as_mut() {
-                ctx.icon_added = false;
-                ctx.retry_idx = 0;
-                ctx.add_or_update_icon();
+                ctx.dispatch(TrayEvent::TaskbarCreated);
             }
         });
         return 0;
@@ -878,10 +1126,10 @@ unsafe extern "system" fn tray_wnd_proc(
             match ev {
                 SHELL_NIN_SELECT | SHELL_NIN_KEYSELECT | WM_LBUTTONUP => {
                     TRAY_CTX.with_borrow_mut(|slot| {
-                        if let Some(ctx) = slot.as_mut()
-                            && ctx.left_cd.allow(Instant::now())
-                        {
-                            crate::capture::spawn_ui_for_instance(&ctx.instance_key, None);
+                        if let Some(ctx) = slot.as_mut() {
+                            ctx.dispatch(TrayEvent::LeftClick {
+                                now: Instant::now(),
+                            });
                         }
                     });
                 }
@@ -899,7 +1147,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     };
                     TRAY_CTX.with_borrow_mut(|slot| {
                         if let Some(ctx) = slot.as_mut() {
-                            ctx.open_menu_or_fallback(x, y);
+                            ctx.dispatch(TrayEvent::RightClick {
+                                x,
+                                y,
+                                now: Instant::now(),
+                            });
                         }
                     });
                 }
@@ -911,6 +1163,30 @@ unsafe extern "system" fn tray_wnd_proc(
             TRAY_CTX.with_borrow_mut(|slot| {
                 if let Some(ctx) = slot.as_mut() {
                     ctx.add_or_update_icon();
+                }
+            });
+            0
+        }
+        WM_APP_TRAY_UPDATE_AVAILABLE => {
+            TRAY_CTX.with_borrow_mut(|slot| {
+                if let Some(ctx) = slot.as_mut()
+                    && let Some(ver) = ctx.state.updater.peek_pending_notify_version()
+                {
+                    let is_id = ctx.state.get_locale() == "id";
+                    let (title, body) = if is_id {
+                        (
+                            format!("Update Clipvaz {ver} tersedia"),
+                            "Buka Settings → Updates untuk mengunduh dan memasang.".to_owned(),
+                        )
+                    } else {
+                        (
+                            format!("Clipvaz {ver} is available"),
+                            "Open Settings → Updates to download and install.".to_owned(),
+                        )
+                    };
+                    if ctx.show_info_balloon("update_avail", &title, &body) {
+                        ctx.state.updater.consume_pending_notify_version();
+                    }
                 }
             });
             0
@@ -928,23 +1204,14 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_APP_TRAY_FALLBACK_MENU => {
             TRAY_CTX.with_borrow_mut(|slot| {
                 if let Some(ctx) = slot.as_mut() {
-                    let stored = ctx.pending_fallback_pt.take();
-                    let (x, y) = if wparam != 0 || lparam != 0 {
-                        (wparam as i32, lparam as i32)
-                    } else if let Some(pt) = stored {
-                        pt
-                    } else {
-                        let mut pt = POINT::default();
-                        unsafe { GetCursorPos(&mut pt) };
-                        (pt.x, pt.y)
-                    };
-                    ctx.log_ui_failure(2);
-                    ctx.show_warning_balloon(
-                        "ui_timeout",
-                        "Clipvaz UI did not respond",
-                        "Opened recovery menu so you can pause or quit safely.",
-                    );
-                    ctx.show_fallback_menu(x, y);
+                    let seq = wparam as u64;
+                    let mut pt = POINT::default();
+                    unsafe { GetCursorPos(&mut pt) };
+                    ctx.dispatch(TrayEvent::AckTimeout {
+                        seq,
+                        x: pt.x,
+                        y: pt.y,
+                    });
                 }
             });
             0
@@ -953,10 +1220,8 @@ unsafe extern "system" fn tray_wnd_proc(
             if wparam == TRAY_RETRY_TIMER_ID {
                 unsafe { KillTimer(hwnd, TRAY_RETRY_TIMER_ID) };
                 TRAY_CTX.with_borrow_mut(|slot| {
-                    if let Some(ctx) = slot.as_mut()
-                        && !ctx.icon_added
-                    {
-                        ctx.add_or_update_icon();
+                    if let Some(ctx) = slot.as_mut() {
+                        ctx.dispatch(TrayEvent::RetryTimer);
                     }
                 });
             } else if wparam == TRAY_PAUSE_TIMER_ID {
@@ -1043,14 +1308,10 @@ fn run_tray_thread(
         instance_key,
         uid,
         taskbar_created_msg,
-        icon_added: false,
         current_icon: null_mut(),
-        retry_idx: 0,
-        left_cd: ClickCooldown::new(LEFT_CLICK_DEBOUNCE_MS),
-        right_cd: ClickCooldown::new(RIGHT_CLICK_COALESCE_MS),
+        controller: TrayController::new(),
         balloon_limiter: BalloonLimiter::new(BALLOON_COOLDOWN_SECS),
         menu_gen: Arc::new(AtomicU64::new(0)),
-        pending_fallback_pt: None,
     };
     ctx.add_or_update_icon();
     TRAY_CTX.set(Some(ctx));
@@ -1167,5 +1428,116 @@ mod tests {
         assert_ne!(dark, attn, "attention icon must display badge");
         assert_ne!(dark, paused, "paused icon must display badge");
         assert_ne!(dark, disabled, "disabled icon must look distinct");
+    }
+
+    #[test]
+    fn tray_controller_spawn_failure_emits_single_log_and_balloon() {
+        let mut ctrl = TrayController::new();
+        let t0 = Instant::now();
+        let start = ctrl.handle(TrayEvent::RightClick {
+            x: 120,
+            y: 340,
+            now: t0,
+        });
+        let seq = match start.as_slice() {
+            [TrayEffect::StartAckWaiter { seq, .. }] => *seq,
+            other => panic!("unexpected start effects: {other:?}"),
+        };
+        let fail = ctrl.handle(TrayEvent::MenuLaunchResolved {
+            seq,
+            x: 120,
+            y: 340,
+            outcome: crate::capture::TrayMenuLaunch::Failed,
+        });
+        assert_eq!(
+            fail,
+            vec![
+                TrayEffect::LogUiFailure { code: 1 },
+                TrayEffect::ShowWarningBalloon {
+                    key: "ui_unavailable",
+                    title: "Clipvaz UI unavailable",
+                    body: "Could not open the Clipvaz menu. Opened recovery menu.",
+                },
+                TrayEffect::ShowFallback { x: 120, y: 340 },
+            ]
+        );
+        // A late timeout for the SAME sequence is ignored because pending_fallback was cleared.
+        let late_same_seq = ctrl.handle(TrayEvent::AckTimeout {
+            seq,
+            x: 999,
+            y: 999,
+        });
+        assert!(
+            late_same_seq.is_empty(),
+            "late ack timeout for resolved seq must be ignored"
+        );
+        // Advancing seq with a new RightClick also ignores the previous sequence timeout.
+        let _ = ctrl.handle(TrayEvent::RightClick {
+            x: 0,
+            y: 0,
+            now: t0 + Duration::from_secs(1),
+        });
+        let stale = ctrl.handle(TrayEvent::AckTimeout {
+            seq,
+            x: 999,
+            y: 999,
+        });
+        assert!(stale.is_empty(), "stale ack timeout must be ignored");
+    }
+
+    #[test]
+    fn tray_controller_preserves_zero_zero_anchor_on_timeout() {
+        let mut ctrl = TrayController::new();
+        let t0 = Instant::now();
+        let start = ctrl.handle(TrayEvent::RightClick {
+            x: 0,
+            y: 0,
+            now: t0,
+        });
+        let seq = match start.as_slice() {
+            [TrayEffect::StartAckWaiter { seq, .. }] => *seq,
+            other => panic!("unexpected start effects: {other:?}"),
+        };
+        let timeout = ctrl.handle(TrayEvent::AckTimeout {
+            seq,
+            x: 500,
+            y: 600,
+        });
+        assert_eq!(
+            timeout.last(),
+            Some(&TrayEffect::ShowFallback { x: 0, y: 0 })
+        );
+    }
+
+    #[test]
+    fn tray_controller_retry_backoff_and_taskbar_created() {
+        let mut ctrl = TrayController::new();
+        for &expected in NIM_ADD_RETRY_DELAYS_MS {
+            assert_eq!(
+                ctrl.handle(TrayEvent::IconResult { added: false }),
+                vec![TrayEffect::ScheduleRetry {
+                    delay_ms: expected as u32
+                }]
+            );
+        }
+        assert_eq!(
+            ctrl.handle(TrayEvent::IconResult { added: false }),
+            vec![TrayEffect::KillRetry]
+        );
+        assert_eq!(
+            ctrl.handle(TrayEvent::IconResult { added: true }),
+            vec![TrayEffect::KillRetry]
+        );
+        assert_eq!(
+            ctrl.handle(TrayEvent::RetryTimer),
+            Vec::<TrayEffect>::new(),
+            "RetryTimer must no-op once icon is added"
+        );
+        assert_eq!(
+            ctrl.handle(TrayEvent::TaskbarCreated),
+            vec![TrayEffect::RefreshIcon]
+        );
+        assert!(!ctrl.icon_added);
+        assert_eq!(ctrl.retry_idx, 0);
     }
 }

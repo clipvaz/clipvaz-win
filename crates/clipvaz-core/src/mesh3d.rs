@@ -1,5 +1,5 @@
 //! Pure, zero-dependency bounded 3D mesh parsers (`.stl` Binary & ASCII, `.obj`, `.glb`)
-//! for Clipvaz Wave 3 turntable previews (`RMP-08`).
+//! for Clipvaz turntable previews (`RMP-08`).
 //! Enforces strict file-size, vertex, and triangle ceilings before allocation.
 
 /// Maximum 3D file size accepted for local preview parsing (16 MiB).

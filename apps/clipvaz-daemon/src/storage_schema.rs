@@ -162,6 +162,17 @@ fn migrate_to_v12_sessions_autoincrement(conn: &mut Connection) -> Result<(), St
     Ok(())
 }
 
+fn migrate_to_v13_semantic_hint(conn: &mut Connection) -> Result<(), StorageError> {
+    let has_hint = column_exists(conn, "clips", "semantic_hint")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_hint {
+        tx.execute("ALTER TABLE clips ADD COLUMN semantic_hint TEXT;", [])?;
+    }
+    tx.execute("UPDATE schema_meta SET version = 13 WHERE id = 1;", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn ensure_latest_indexes(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_clip_occurrences_latest
@@ -321,6 +332,10 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
                     migrate_to_v12_sessions_autoincrement(conn)?;
                     version = 12;
                 }
+                12 => {
+                    migrate_to_v13_semantic_hint(conn)?;
+                    version = 13;
+                }
                 v => {
                     return Err(StorageError::IncompatibleSchema {
                         found: v,
@@ -347,7 +362,8 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
              last_counted_ms INTEGER NOT NULL,
              created_ms INTEGER NOT NULL,
              is_sensitive INTEGER NOT NULL DEFAULT 0,
-             note TEXT NOT NULL DEFAULT ''
+             note TEXT NOT NULL DEFAULT '',
+             semantic_hint TEXT
          );
          CREATE TABLE clip_bodies (
              clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
@@ -434,7 +450,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
              content_rowid='clip_id',
              tokenize='trigram'
          );
-         INSERT INTO schema_meta(id, version) VALUES(1, 12);",
+         INSERT INTO schema_meta(id, version) VALUES(1, 13);",
     )?;
     tx.commit()?;
     Ok(())

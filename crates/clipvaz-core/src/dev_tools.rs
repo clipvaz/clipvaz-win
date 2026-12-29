@@ -1017,7 +1017,7 @@ fn encode_base64_bytes(data: &[u8]) -> String {
     out
 }
 
-fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, &'static str> {
+pub fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;

@@ -32,6 +32,14 @@ use windows_sys::core::w;
 use crate::render::{Canvas, Fonts, Palette};
 
 const EM_GETSEL: u32 = 0x00B0;
+/// `DWMERR_COMPOSITIONDISABLED` returned during RDP/display reconfiguration/GPU reset.
+#[cfg(test)]
+const DWMERR_COMPOSITIONDISABLED: i32 = 0x8026_3001_u32 as i32;
+
+/// Returns `true` only when both DWM backdrop calls succeed (catches `0x80263001` and errors).
+pub(crate) const fn is_dwm_backdrop_hr_ok(ext_hr: i32, attr_hr: i32) -> bool {
+    ext_hr >= 0 && attr_hr >= 0
+}
 
 pub const fn rgb_to_colorref(hex: u32) -> u32 {
     ((hex & 0xff) << 16) | (hex & 0x0000_ff00) | ((hex >> 16) & 0xff)
@@ -127,15 +135,19 @@ pub fn apply_window_chrome(hwnd: HWND, dark: bool) -> bool {
         cyBottomHeight: -1,
     };
     let backdrop = DWMSBT_TRANSIENTWINDOW;
-    let ext_ok = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } == 0;
-    let attr_ok = unsafe {
+    let ext_hr = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    let attr_hr = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
             (&raw const backdrop).cast(),
             std::mem::size_of::<i32>() as u32,
         )
-    } == 0;
+    };
+    if !is_dwm_backdrop_hr_ok(ext_hr, attr_hr) {
+        apply_solid_rounded_chrome(hwnd, dark);
+        return false;
+    }
     unsafe {
         SetWindowPos(
             hwnd,
@@ -147,7 +159,7 @@ pub fn apply_window_chrome(hwnd: HWND, dark: bool) -> bool {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         );
     }
-    ext_ok && attr_ok
+    true
 }
 
 pub fn transparency_allowed() -> bool {
@@ -860,4 +872,17 @@ unsafe extern "system" fn field_host_wndproc(
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dwm_backdrop_hr_check_rejects_composition_disabled_and_errors() {
+        assert!(is_dwm_backdrop_hr_ok(0, 0));
+        assert!(!is_dwm_backdrop_hr_ok(DWMERR_COMPOSITIONDISABLED, 0));
+        assert!(!is_dwm_backdrop_hr_ok(0, DWMERR_COMPOSITIONDISABLED));
+        assert!(!is_dwm_backdrop_hr_ok(-1, 0));
+    }
 }

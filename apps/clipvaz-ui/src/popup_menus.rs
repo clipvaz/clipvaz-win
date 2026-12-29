@@ -27,38 +27,75 @@ use windows_sys::core::w;
 
 use crate::fluent_menu::{MenuItem, show_fluent_menu};
 use crate::ipc_client::{ClientError, DaemonClient, StartTranslateReply};
-use crate::popup::{
-    BgOpOutcome, MENU_AI_REWRITE, MENU_AI_SUMMARY, MENU_BASE64_TO_IMG, MENU_CLIP_NOTE,
-    MENU_COMPRESS_PDF, MENU_DELETE, MENU_EXCLUDE_APP, MENU_EXTRACT_BASE, MENU_FILE_VERIFY_HASH,
-    MENU_FIN_ADD_TAX, MENU_FIN_DIRTY_SUM, MENU_FIN_RAW_NUM, MENU_FIN_SPLIT_TAX,
-    MENU_FIN_SWAP_US_ID, MENU_FIN_TERBILANG, MENU_IMG_COMPRESS_WEBP, MENU_IMG_OCR,
-    MENU_IMG_RESIZE_50, MENU_IMG_RESIZE_PRESET_BASE, MENU_IMG_SCAN_QR, MENU_IMG_TO_BASE64,
-    MENU_LAN_SEND_QR, MENU_OPEN_PATH_EXPLORER, MENU_OPEN_SOURCE_LINK, MENU_PASTE,
-    MENU_PASTE_AS_FILE, MENU_PASTE_FORMAT_BASE, MENU_PASTE_PLAIN, MENU_PASTE_SAFE_1LINE, MENU_PIN,
-    MENU_SAVE_AS_TEMPLATE, MENU_SESSION_DELETE, MENU_SESSION_KEEP_TOP, MENU_SESSION_OPEN,
-    MENU_SESSION_RENAME, MENU_SHOW_QR, MENU_TEAR_OFF_STICKER, MENU_TEMPLATE_DELETE,
-    MENU_TEMPLATE_EDIT, MENU_TEMPLATE_KEEP_TOP, MENU_TEMPLATE_USE, MENU_TOGGLE_QUEUE,
-    MENU_TOGGLE_SHIFT_INSERT, MENU_TRANSLATE_DEFAULT, MENU_TRANSLATE_TO_BASE, MENU_TX_AR_COPY,
-    MENU_TX_AR_SCALE_50, MENU_TX_AR_SCALE_200, MENU_TX_B64_DECODE, MENU_TX_B64_ENCODE,
-    MENU_TX_CAMEL, MENU_TX_CFG_JSON, MENU_TX_CFG_TOML, MENU_TX_CFG_YAML, MENU_TX_CODE_BEAUTIFY,
-    MENU_TX_CODE_MINIFY, MENU_TX_COLLAPSE_SPACES, MENU_TX_CURL_FETCH, MENU_TX_CURL_PY_REQ,
-    MENU_TX_CURL_STRIP_HDRS, MENU_TX_CURL_URL, MENU_TX_DEDUP_ORDER, MENU_TX_EXTRACT_EMAILS,
-    MENU_TX_EXTRACT_WA, MENU_TX_HASH_BLAKE3, MENU_TX_HASH_MD5, MENU_TX_HASH_SHA256,
-    MENU_TX_HASH_SHA512, MENU_TX_HEX_HSL, MENU_TX_HEX_OKLCH, MENU_TX_HEX_RGB, MENU_TX_HTML_ENT_DEC,
-    MENU_TX_HTML_ENT_ENC, MENU_TX_HTML_MD, MENU_TX_ISO_TO_UNIX, MENU_TX_JOIN_LINES,
-    MENU_TX_JSON_ESCAPE, MENU_TX_JSON_MINIFY, MENU_TX_JSON_PRETTY, MENU_TX_JSON_TO_QUERY,
-    MENU_TX_JSON_UNESCAPE, MENU_TX_JWT_DECODE, MENU_TX_KEBAB, MENU_TX_LINE_NUMBERS, MENU_TX_LOWER,
-    MENU_TX_MASK_PII, MENU_TX_NORMALIZE_CHAT, MENU_TX_ONE_SENTENCE_LINE, MENU_TX_PASCAL,
-    MENU_TX_QUERY_TO_JSON, MENU_TX_REMOVE_BLANKS, MENU_TX_REVERSE_TEXT, MENU_TX_SENTENCE,
-    MENU_TX_SLUGIFY, MENU_TX_SNAKE, MENU_TX_SORT_ASC, MENU_TX_SORT_UNIQUE, MENU_TX_STRIP_ENV,
-    MENU_TX_SVG_CSS, MENU_TX_SVG_OPT, MENU_TX_SWAP_SLASH, MENU_TX_TBL_CSV, MENU_TX_TBL_CSV_SEMI,
-    MENU_TX_TBL_JSON, MENU_TX_TBL_MD, MENU_TX_TBL_SQL, MENU_TX_TITLE, MENU_TX_TRIM_LINES,
-    MENU_TX_ULID_TO_ISO, MENU_TX_UNWRAP_PDF, MENU_TX_UPPER, MENU_TX_URL_CLEAN, MENU_TX_URL_DECODE,
-    MENU_TX_URL_ENCODE, MENU_UNIT_CONV_BASE, MENU_UNIT_CONV_RAW, PasteAction, WindowCtx,
-};
+use crate::popup::{BgOpOutcome, PasteAction, WindowCtx};
 use crate::popup_chrome::show_non_focus_toast;
 use crate::popup_layout::is_image_file_clip;
 use crate::popup_state::{ActiveTab, flatten_for_terminal_shell, normalize_plain_text};
+
+/// Ephemeral per-menu command table mapping Win32/Fluent 1-based handles directly to typed actions.
+/// Eliminates global `MENU_*` magic integers (`0` remains non-selectable / cancel).
+struct MenuCommandTable<T> {
+    entries: Vec<T>,
+}
+
+impl<T> Default for MenuCommandTable<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> MenuCommandTable<T> {
+    fn register(&mut self, action: T) -> usize {
+        self.entries.push(action);
+        self.entries.len()
+    }
+
+    fn take(mut self, cmd: usize) -> Option<T> {
+        cmd.checked_sub(1)
+            .and_then(|idx| (idx < self.entries.len()).then(|| self.entries.swap_remove(idx)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMenuCmd {
+    Open,
+    KeepTop,
+    Rename,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateMenuCmd {
+    Use,
+    KeepTop,
+    Edit,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceMenuCmd {
+    Switch(usize),
+    CleanToggle,
+    CleanPins,
+    Add,
+    Rename,
+    Color,
+    DeleteMove,
+    Manage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemMenuCmd {
+    Core(clipvaz_core::context_menu::MenuActionId),
+    TranslateTo(usize),
+    MoveToWorkspace(usize),
+    ExtractValue(usize),
+    PasteFormat(usize),
+    ClipNote,
+    SendToPhoneLan,
+}
 
 /// Pure renderer converting `clipvaz_core::context_menu::MenuSection` into Fluent `MenuItem`s.
 /// Inserts `MenuItem::Separator` strictly between non-empty sections (zero double/trailing dividers)
@@ -66,19 +103,26 @@ use crate::popup_state::{ActiveTab, flatten_for_terminal_shell, normalize_plain_
 fn render_resolved_sections(
     sections: &[clipvaz_core::context_menu::MenuSection],
     preferred_lang: &str,
+    ws_move_sub: &[MenuItem],
+    cmds: &mut MenuCommandTable<ItemMenuCmd>,
 ) -> Vec<MenuItem> {
-    let mut out = Vec::new();
-    for (idx, sec) in sections
-        .iter()
-        .filter(|s| !s.entries.is_empty())
-        .enumerate()
-    {
-        if idx > 0 {
-            out.push(MenuItem::Separator);
-        }
+    let mut out: Vec<MenuItem> = Vec::new();
+    for sec in sections {
+        let mut sec_items = Vec::new();
         for entry in &sec.entries {
-            out.push(render_resolved_entry(entry, preferred_lang));
+            if let Some(item) = render_resolved_entry(entry, preferred_lang, ws_move_sub, cmds) {
+                sec_items.push(item);
+            }
         }
+        if !sec_items.is_empty() {
+            if !out.is_empty() && !matches!(out.last(), Some(MenuItem::Separator)) {
+                out.push(MenuItem::Separator);
+            }
+            out.extend(sec_items);
+        }
+    }
+    while matches!(out.last(), Some(MenuItem::Separator)) {
+        out.pop();
     }
     out
 }
@@ -93,7 +137,7 @@ fn open_safe_url(url: &str) -> bool {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
+    let res = unsafe {
         ShellExecuteW(
             null_mut(),
             w!("open"),
@@ -101,9 +145,9 @@ fn open_safe_url(url: &str) -> bool {
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOWNORMAL,
-        );
-    }
-    true
+        )
+    };
+    (res as isize) > 32
 }
 
 /// Returns supported translation languages ordered with `preferred_code` pinned at the very top.
@@ -128,7 +172,9 @@ fn ordered_translation_languages(
 fn render_resolved_entry(
     entry: &clipvaz_core::context_menu::MenuEntry,
     preferred_lang: &str,
-) -> MenuItem {
+    ws_move_sub: &[MenuItem],
+    cmds: &mut MenuCommandTable<ItemMenuCmd>,
+) -> Option<MenuItem> {
     use clipvaz_core::context_menu::{MenuActionId, MenuEntryKind};
     match &entry.kind {
         MenuEntryKind::Submenu(children) => {
@@ -145,146 +191,41 @@ fn render_resolved_entry(
                     for (idx, lang) in ordered_translation_languages(preferred_lang) {
                         sub.push(
                             MenuItem::action(
-                                MENU_TRANSLATE_TO_BASE + idx,
+                                cmds.register(ItemMenuCmd::TranslateTo(idx)),
                                 format!("{} ({})", lang.display_name, lang.code),
                             )
                             .checked(lang.code.eq_ignore_ascii_case(preferred_lang)),
                         );
                     }
-                } else {
-                    sub.push(render_resolved_entry(child, preferred_lang));
+                } else if let Some(rendered) =
+                    render_resolved_entry(child, preferred_lang, ws_move_sub, cmds)
+                {
+                    sub.push(rendered);
                 }
             }
-            MenuItem::submenu(entry.label.clone(), entry.icon, sub)
+            (!sub.is_empty()).then(|| MenuItem::submenu(entry.label.clone(), entry.icon, sub))
         }
         MenuEntryKind::Action(MenuActionId::TranslateToSubmenu) => {
             let lang_items: Vec<MenuItem> = ordered_translation_languages(preferred_lang)
                 .into_iter()
                 .map(|(idx, lang)| {
                     MenuItem::action(
-                        MENU_TRANSLATE_TO_BASE + idx,
+                        cmds.register(ItemMenuCmd::TranslateTo(idx)),
                         format!("{} ({})", lang.display_name, lang.code),
                     )
                     .checked(lang.code.eq_ignore_ascii_case(preferred_lang))
                 })
                 .collect();
-            MenuItem::submenu(entry.label.clone(), entry.icon, lang_items)
+            Some(MenuItem::submenu(
+                entry.label.clone(),
+                entry.icon,
+                lang_items,
+            ))
         }
+        MenuEntryKind::Action(MenuActionId::MoveToWorkspaceSubmenu) => (!ws_move_sub.is_empty())
+            .then(|| MenuItem::submenu(entry.label.clone(), entry.icon, ws_move_sub.to_vec())),
         MenuEntryKind::Action(id) => {
-            let cmd = match id {
-                MenuActionId::Paste => MENU_PASTE,
-                MenuActionId::SafePasteOneLine => MENU_PASTE_SAFE_1LINE,
-                MenuActionId::PastePlainText | MenuActionId::PastePathsAsText => MENU_PASTE_PLAIN,
-                MenuActionId::ToggleQueue => MENU_TOGGLE_QUEUE,
-                MenuActionId::PasteAsFile => MENU_PASTE_AS_FILE,
-                MenuActionId::TranslateDefault => MENU_TRANSLATE_DEFAULT,
-                MenuActionId::ScanQr => MENU_IMG_SCAN_QR,
-                MenuActionId::ShowQr => MENU_SHOW_QR,
-                MenuActionId::ExtractOcr => MENU_IMG_OCR,
-                MenuActionId::ResizeImage50 => MENU_IMG_RESIZE_50,
-                MenuActionId::ResizeImageMaxDim(dim) => {
-                    let idx = clipvaz_core::image_dib::IMAGE_RESIZE_PRESETS
-                        .iter()
-                        .position(|&p| p == *dim)
-                        .unwrap_or(4);
-                    MENU_IMG_RESIZE_PRESET_BASE + idx
-                }
-                MenuActionId::CompressImageWebp => MENU_IMG_COMPRESS_WEBP,
-                MenuActionId::ImageToBase64 => MENU_IMG_TO_BASE64,
-                MenuActionId::Base64ToImageFile => MENU_BASE64_TO_IMG,
-                MenuActionId::VerifyFileHashes => MENU_FILE_VERIFY_HASH,
-                MenuActionId::CompressPdf => MENU_COMPRESS_PDF,
-                MenuActionId::HtmlToMarkdown => MENU_TX_HTML_MD,
-                MenuActionId::TableToMarkdown => MENU_TX_TBL_MD,
-                MenuActionId::TableToCsv => MENU_TX_TBL_CSV,
-                MenuActionId::TableToCsvSemicolon => MENU_TX_TBL_CSV_SEMI,
-                MenuActionId::TableToJson => MENU_TX_TBL_JSON,
-                MenuActionId::TableToSqlIn => MENU_TX_TBL_SQL,
-                MenuActionId::FormatJsonPretty => MENU_TX_JSON_PRETTY,
-                MenuActionId::MinifyJson => MENU_TX_JSON_MINIFY,
-                MenuActionId::JsonToQuery => MENU_TX_JSON_TO_QUERY,
-                MenuActionId::DecodeJwt => MENU_TX_JWT_DECODE,
-                MenuActionId::DecodeBase64 => MENU_TX_B64_DECODE,
-                MenuActionId::EncodeBase64 => MENU_TX_B64_ENCODE,
-                MenuActionId::HexToRgb => MENU_TX_HEX_RGB,
-                MenuActionId::HexToHsl => MENU_TX_HEX_HSL,
-                MenuActionId::HexToOklch => MENU_TX_HEX_OKLCH,
-                MenuActionId::StripUrlTracking => MENU_TX_URL_CLEAN,
-                MenuActionId::QueryToJson => MENU_TX_QUERY_TO_JSON,
-                MenuActionId::OptimizeSvg => MENU_TX_SVG_OPT,
-                MenuActionId::SvgToCssDataUri => MENU_TX_SVG_CSS,
-                MenuActionId::BeautifyCode => MENU_TX_CODE_BEAUTIFY,
-                MenuActionId::MinifyCode => MENU_TX_CODE_MINIFY,
-                MenuActionId::StripEnvValues => MENU_TX_STRIP_ENV,
-                MenuActionId::ConfigToJson => MENU_TX_CFG_JSON,
-                MenuActionId::ConfigToYaml => MENU_TX_CFG_YAML,
-                MenuActionId::ConfigToToml => MENU_TX_CFG_TOML,
-                MenuActionId::CamelCase => MENU_TX_CAMEL,
-                MenuActionId::SnakeCase => MENU_TX_SNAKE,
-                MenuActionId::KebabCase => MENU_TX_KEBAB,
-                MenuActionId::PascalCase => MENU_TX_PASCAL,
-                MenuActionId::Slugify => MENU_TX_SLUGIFY,
-                MenuActionId::Uppercase => MENU_TX_UPPER,
-                MenuActionId::Lowercase => MENU_TX_LOWER,
-                MenuActionId::TitleCase => MENU_TX_TITLE,
-                MenuActionId::SentenceCase => MENU_TX_SENTENCE,
-                MenuActionId::UrlEncode => MENU_TX_URL_ENCODE,
-                MenuActionId::UrlDecode => MENU_TX_URL_DECODE,
-                MenuActionId::HtmlEntityEncode => MENU_TX_HTML_ENT_ENC,
-                MenuActionId::HtmlEntityDecode => MENU_TX_HTML_ENT_DEC,
-                MenuActionId::JsonStringEscape => MENU_TX_JSON_ESCAPE,
-                MenuActionId::JsonStringUnescape => MENU_TX_JSON_UNESCAPE,
-                MenuActionId::HashSha256 => MENU_TX_HASH_SHA256,
-                MenuActionId::HashSha512 => MENU_TX_HASH_SHA512,
-                MenuActionId::HashMd5 => MENU_TX_HASH_MD5,
-                MenuActionId::HashBlake3 => MENU_TX_HASH_BLAKE3,
-                MenuActionId::TrimLines => MENU_TX_TRIM_LINES,
-                MenuActionId::CollapseSpaces => MENU_TX_COLLAPSE_SPACES,
-                MenuActionId::RemoveBlankLines => MENU_TX_REMOVE_BLANKS,
-                MenuActionId::OneSentencePerLine => MENU_TX_ONE_SENTENCE_LINE,
-                MenuActionId::AddLineNumbers => MENU_TX_LINE_NUMBERS,
-                MenuActionId::SortLinesAsc => MENU_TX_SORT_ASC,
-                MenuActionId::RemoveDuplicateLinesKeepOrder => MENU_TX_DEDUP_ORDER,
-                MenuActionId::ReverseText => MENU_TX_REVERSE_TEXT,
-                MenuActionId::SortUniqueLines => MENU_TX_SORT_UNIQUE,
-                MenuActionId::JoinLines => MENU_TX_JOIN_LINES,
-                MenuActionId::UnwrapPdfParagraphs => MENU_TX_UNWRAP_PDF,
-                MenuActionId::ExtractEmails => MENU_TX_EXTRACT_EMAILS,
-                MenuActionId::ExtractPhonesWa => MENU_TX_EXTRACT_WA,
-                MenuActionId::MaskPii => MENU_TX_MASK_PII,
-                MenuActionId::CurlExtractUrl => MENU_TX_CURL_URL,
-                MenuActionId::CurlStripHeaders => MENU_TX_CURL_STRIP_HDRS,
-                MenuActionId::CurlToFetch => MENU_TX_CURL_FETCH,
-                MenuActionId::CurlToPythonRequests => MENU_TX_CURL_PY_REQ,
-                MenuActionId::IsoToUnix => MENU_TX_ISO_TO_UNIX,
-                MenuActionId::UlidToIso => MENU_TX_ULID_TO_ISO,
-                MenuActionId::SwapPathSlashes => MENU_TX_SWAP_SLASH,
-                MenuActionId::OpenPathInExplorer => MENU_OPEN_PATH_EXPLORER,
-                MenuActionId::AspectRatioCopy => MENU_TX_AR_COPY,
-                MenuActionId::AspectRatioScale50 => MENU_TX_AR_SCALE_50,
-                MenuActionId::AspectRatioScale200 => MENU_TX_AR_SCALE_200,
-                MenuActionId::NormalizeChatLog => MENU_TX_NORMALIZE_CHAT,
-                MenuActionId::FinanceAddTax => MENU_FIN_ADD_TAX,
-                MenuActionId::FinanceSplitTax => MENU_FIN_SPLIT_TAX,
-                MenuActionId::FinanceTerbilang => MENU_FIN_TERBILANG,
-                MenuActionId::FinanceSwapUsId => MENU_FIN_SWAP_US_ID,
-                MenuActionId::FinanceRawNumber => MENU_FIN_RAW_NUM,
-                MenuActionId::FinanceCopyDirtySum => MENU_FIN_DIRTY_SUM,
-                MenuActionId::UnitConvertCopy(idx) => MENU_UNIT_CONV_BASE + (*idx).min(5),
-                MenuActionId::UnitConvertRaw => MENU_UNIT_CONV_RAW,
-                MenuActionId::TogglePin => MENU_PIN,
-                MenuActionId::ToggleGlobal => crate::popup::MENU_WS_TOGGLE_GLOBAL,
-                MenuActionId::MoveToWorkspaceSubmenu => 0,
-                MenuActionId::SaveAsTemplate => MENU_SAVE_AS_TEMPLATE,
-                MenuActionId::TearOffSticker => MENU_TEAR_OFF_STICKER,
-                MenuActionId::OpenSourceLink => MENU_OPEN_SOURCE_LINK,
-                MenuActionId::ToggleShiftInsert => MENU_TOGGLE_SHIFT_INSERT,
-                MenuActionId::ExcludeApp => MENU_EXCLUDE_APP,
-                MenuActionId::Delete => MENU_DELETE,
-                MenuActionId::AiRewrite => MENU_AI_REWRITE,
-                MenuActionId::AiSummary => MENU_AI_SUMMARY,
-                MenuActionId::TranslateToSubmenu => 0,
-            };
+            let cmd = cmds.register(ItemMenuCmd::Core(*id));
             let mut m = MenuItem::action(cmd, entry.label.clone());
             if let Some(icon) = entry.icon {
                 m = m.with_icon(icon);
@@ -298,7 +239,7 @@ fn render_resolved_entry(
             if entry.destructive {
                 m = m.destructive();
             }
-            m
+            Some(m)
         }
     }
 }
@@ -310,7 +251,7 @@ pub(crate) fn show_session_menu_reentrant_safe(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<HWND> {
-    let (hwnd, dpi, dark, palette, items) = {
+    let (hwnd, dpi, dark, palette, items, cmds) = {
         let mut ctx = cell.borrow_mut();
         let is_top = ctx.is_session_top(session_id);
         let is_id = ctx.state.is_id();
@@ -320,44 +261,52 @@ pub(crate) fn show_session_menu_reentrant_safe(
             (false, false) => "Keep at Top",
             (false, true) => "Tahan di Atas",
         };
+        let mut cmds = MenuCommandTable::default();
         let items = vec![
-            MenuItem::action(MENU_SESSION_OPEN, "Open")
+            MenuItem::action(cmds.register(SessionMenuCmd::Open), "Open")
                 .with_icon("\u{E8E5}")
                 .with_shortcut("Enter"),
-            MenuItem::action(MENU_SESSION_KEEP_TOP, keep_label)
+            MenuItem::action(cmds.register(SessionMenuCmd::KeepTop), keep_label)
                 .with_icon("\u{E898}")
                 .checked(is_top),
-            MenuItem::action(MENU_SESSION_RENAME, "Rename")
+            MenuItem::action(cmds.register(SessionMenuCmd::Rename), "Rename")
                 .with_icon("\u{E8AC}")
                 .with_shortcut("F2"),
             MenuItem::Separator,
-            MenuItem::action(MENU_SESSION_DELETE, "Delete")
+            MenuItem::action(cmds.register(SessionMenuCmd::Delete), "Delete")
                 .with_icon("\u{E74D}")
                 .with_shortcut("Del")
                 .destructive(),
         ];
         ctx.in_menu = true;
-        (ctx.hwnd, ctx.effective_dpi(), ctx.dark, ctx.palette, items)
+        (
+            ctx.hwnd,
+            ctx.effective_dpi(),
+            ctx.dark,
+            ctx.palette,
+            items,
+            cmds,
+        )
     };
     let cmd = show_fluent_menu(hwnd, screen_x, screen_y, dpi, dark, palette, items);
     let mut ctx = cell.borrow_mut();
     ctx.in_menu = false;
-    match cmd {
-        MENU_SESSION_OPEN => {
+    match cmds.take(cmd) {
+        Some(SessionMenuCmd::Open) => {
             ctx.open_session(session_id);
             None
         }
-        MENU_SESSION_KEEP_TOP => {
+        Some(SessionMenuCmd::KeepTop) => {
             ctx.toggle_session_top(session_id);
             None
         }
-        MENU_SESSION_RENAME => ctx.begin_rename_session(session_id),
-        MENU_SESSION_DELETE => {
+        Some(SessionMenuCmd::Rename) => ctx.begin_rename_session(session_id),
+        Some(SessionMenuCmd::Delete) => {
             ctx.state.selected_session_id = Some(session_id);
             ctx.delete_selected_session();
             None
         }
-        _ => None,
+        None => None,
     }
 }
 
@@ -378,6 +327,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
         extracted_values,
         clip_formats,
         items,
+        cmds,
     ) = {
         let mut ctx = cell.borrow_mut();
         let item = ctx.state.selected_item()?.clone();
@@ -436,13 +386,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
             false
         };
 
-        let menu_kind = match item.kind {
-            WireClipKind::Text => clipvaz_core::context_menu::MenuClipKind::Text,
-            WireClipKind::RichText => clipvaz_core::context_menu::MenuClipKind::RichText,
-            WireClipKind::Table => clipvaz_core::context_menu::MenuClipKind::Table,
-            WireClipKind::Image => clipvaz_core::context_menu::MenuClipKind::Image,
-            WireClipKind::FileList => clipvaz_core::context_menu::MenuClipKind::FileList,
-        };
+        let menu_kind = crate::popup_state::wire_to_core_kind(item.kind);
         let is_img_item =
             !item.is_sensitive && (item.kind == WireClipKind::Image || is_image_file_clip(&item));
         let has_qr = ctx.detected_qr_for(item.id, is_img_item).is_some();
@@ -483,40 +427,25 @@ pub(crate) fn show_item_menu_reentrant_safe(
             },
         );
         let preferred_lang = ctx.last_translate_lang.clone();
+        let mut cmds = MenuCommandTable::default();
         let ws_move_sub: Vec<MenuItem> = if ctx.workspaces.len() > 1 {
             ctx.workspaces
                 .iter()
                 .enumerate()
-                .take(5)
                 .filter(|(_, w)| w.id != item.workspace_id)
+                .take(5)
                 .map(|(idx, w)| {
-                    MenuItem::action(crate::popup::MENU_WS_MOVE_BASE + idx, w.name.clone())
+                    MenuItem::action(
+                        cmds.register(ItemMenuCmd::MoveToWorkspace(idx)),
+                        w.name.clone(),
+                    )
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let mut items = render_resolved_sections(&sections, &preferred_lang);
-        if !ws_move_sub.is_empty() {
-            for mi in &mut items {
-                if let MenuItem::Action { label, .. } = mi
-                    && label == "Move to Workspace"
-                {
-                    *mi = MenuItem::submenu(
-                        "Move to Workspace",
-                        Some("\u{E821}"),
-                        ws_move_sub.clone(),
-                    );
-                }
-            }
-        } else {
-            items.retain(|mi| {
-                !matches!(
-                    mi,
-                    MenuItem::Action { id: 0, label, .. } if label == "Move to Workspace"
-                )
-            });
-        }
+        let mut items =
+            render_resolved_sections(&sections, &preferred_lang, &ws_move_sub, &mut cmds);
 
         if let Some(structured) = structured_opt {
             let mut ext_items = Vec::new();
@@ -525,7 +454,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
                     for (idx, f) in fields.into_iter().take(16).enumerate() {
                         let preview: String = f.value.chars().take(24).collect();
                         ext_items.push(MenuItem::action(
-                            MENU_EXTRACT_BASE + idx,
+                            cmds.register(ItemMenuCmd::ExtractValue(idx)),
                             format!("{}: {preview}", f.label),
                         ));
                         extracted_values.push(f.value);
@@ -537,7 +466,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
                         headers.into_iter().zip(columns).take(16).enumerate()
                     {
                         ext_items.push(MenuItem::action(
-                            MENU_EXTRACT_BASE + idx,
+                            cmds.register(ItemMenuCmd::ExtractValue(idx)),
                             format!("Col {}: {hdr}", idx + 1),
                         ));
                         extracted_values.push(col_val);
@@ -569,7 +498,10 @@ pub(crate) fn show_item_menu_reentrant_safe(
             } else {
                 "Edit Label…"
             };
-            trailing_items.push(MenuItem::action(MENU_CLIP_NOTE, note_lbl).with_icon("\u{E70B}"));
+            trailing_items.push(
+                MenuItem::action(cmds.register(ItemMenuCmd::ClipNote), note_lbl)
+                    .with_icon("\u{E70B}"),
+            );
         }
 
         let clip_formats = if !item.is_sensitive {
@@ -594,7 +526,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
                         "image/png" => "Image (PNG)",
                         other => other,
                     };
-                    MenuItem::action(MENU_PASTE_FORMAT_BASE + i, lbl)
+                    MenuItem::action(cmds.register(ItemMenuCmd::PasteFormat(i)), lbl)
                 })
                 .collect();
             trailing_items.push(MenuItem::submenu(
@@ -605,8 +537,10 @@ pub(crate) fn show_item_menu_reentrant_safe(
         }
 
         if !item.is_sensitive && item.kind != WireClipKind::Image {
-            trailing_items
-                .push(MenuItem::action(MENU_LAN_SEND_QR, "Send to Phone").with_icon("\u{ED14}"));
+            trailing_items.push(
+                MenuItem::action(cmds.register(ItemMenuCmd::SendToPhoneLan), "Send to Phone")
+                    .with_icon("\u{ED14}"),
+            );
         }
 
         // Always insert extra items BEFORE Delete so destructive action stays anchored at the bottom.
@@ -639,11 +573,18 @@ pub(crate) fn show_item_menu_reentrant_safe(
             extracted_values,
             clip_formats,
             items,
+            cmds,
         )
     };
-    let cmd = show_fluent_menu(hwnd, screen_x, screen_y, dpi, dark, palette, items);
-    if cmd >= MENU_PASTE_FORMAT_BASE && (cmd - MENU_PASTE_FORMAT_BASE) < clip_formats.len() {
-        let tag = clip_formats[cmd - MENU_PASTE_FORMAT_BASE].clone();
+    let raw_cmd = show_fluent_menu(hwnd, screen_x, screen_y, dpi, dark, palette, items);
+    let chosen_cmd = cmds.take(raw_cmd);
+    let Some(chosen_cmd) = chosen_cmd else {
+        cell.borrow_mut().in_menu = false;
+        return None;
+    };
+    if let ItemMenuCmd::PasteFormat(fmt_idx) = chosen_cmd
+        && let Some(tag) = clip_formats.get(fmt_idx).cloned()
+    {
         let (preview_hwnd, thwnd, tpid, seq, mini_mode) = {
             let mut ctx = cell.borrow_mut();
             ctx.in_menu = true;
@@ -691,16 +632,14 @@ pub(crate) fn show_item_menu_reentrant_safe(
         ctx.invalidate();
         return None;
     }
-    if cmd >= MENU_EXTRACT_BASE && (cmd - MENU_EXTRACT_BASE) < extracted_values.len() {
-        let val = extracted_values[cmd - MENU_EXTRACT_BASE].clone();
-        {
-            let mut ctx = cell.borrow_mut();
-            ctx.in_menu = false;
-        }
+    if let ItemMenuCmd::ExtractValue(idx) = chosen_cmd
+        && let Some(val) = extracted_values.get(idx).cloned()
+    {
+        cell.borrow_mut().in_menu = false;
         paste_text_reentrant_safe(cell, val);
         return None;
     }
-    if cmd == MENU_CLIP_NOTE {
+    if chosen_cmd == ItemMenuCmd::ClipNote {
         let mut ctx = cell.borrow_mut();
         ctx.in_menu = false;
         let note = ctx
@@ -721,15 +660,16 @@ pub(crate) fn show_item_menu_reentrant_safe(
         ctx.invalidate();
         return None;
     }
-    if cmd == MENU_SAVE_AS_TEMPLATE {
-        {
-            let mut ctx = cell.borrow_mut();
-            ctx.in_menu = false;
-        }
+    use clipvaz_core::context_menu::MenuActionId;
+    if chosen_cmd == ItemMenuCmd::Core(MenuActionId::SaveAsTemplate) {
+        cell.borrow_mut().in_menu = false;
         convert_clip_to_template_reentrant_safe(cell, item_id);
         return None;
     }
-    if cmd == MENU_AI_REWRITE || cmd == MENU_AI_SUMMARY {
+    if matches!(
+        chosen_cmd,
+        ItemMenuCmd::Core(MenuActionId::AiRewrite | MenuActionId::AiSummary)
+    ) {
         let mut ctx = cell.borrow_mut();
         ctx.in_menu = false;
         let is_sens = ctx
@@ -748,7 +688,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
             .as_mut()
             .and_then(|c| c.get_clip_body(item_id).ok())
             .unwrap_or_default();
-        let action = if cmd == MENU_AI_REWRITE {
+        let action = if chosen_cmd == ItemMenuCmd::Core(MenuActionId::AiRewrite) {
             clipvaz_core::ai_adapter::AiAction::Rewrite
         } else {
             clipvaz_core::ai_adapter::AiAction::Summary
@@ -791,7 +731,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
         });
         return None;
     }
-    if cmd == MENU_TEAR_OFF_STICKER {
+    if chosen_cmd == ItemMenuCmd::Core(MenuActionId::TearOffSticker) {
         let mut ctx = cell.borrow_mut();
         ctx.in_menu = false;
         let preview = ctx
@@ -813,7 +753,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
         ctx.invalidate();
         return None;
     }
-    if cmd == MENU_COMPRESS_PDF {
+    if chosen_cmd == ItemMenuCmd::Core(MenuActionId::CompressPdf) {
         let pdf_path = {
             let mut ctx = cell.borrow_mut();
             ctx.in_menu = false;
@@ -836,15 +776,18 @@ pub(crate) fn show_item_menu_reentrant_safe(
     }
     let mut ctx = cell.borrow_mut();
     ctx.in_menu = false;
-    match cmd {
-        MENU_OPEN_SOURCE_LINK => {
+    match chosen_cmd {
+        ItemMenuCmd::Core(id) if let Some(op) = id.as_transform_op() => {
+            Some(PasteAction::Transform { id: item_id, op })
+        }
+        ItemMenuCmd::Core(MenuActionId::OpenSourceLink) => {
             drop(ctx);
             if let Some(ref url) = source_ref {
                 open_safe_url(url);
             }
             None
         }
-        MENU_TOGGLE_SHIFT_INSERT => {
+        ItemMenuCmd::Core(MenuActionId::ToggleShiftInsert) => {
             if let Some(ref app) = source_app {
                 if let Some(client) = ctx.client.as_mut() {
                     let cur = client.get_shift_insert_apps().unwrap_or_default();
@@ -870,173 +813,29 @@ pub(crate) fn show_item_menu_reentrant_safe(
             }
             None
         }
-        MENU_PASTE => Some(PasteAction::Default(item_id)),
-        MENU_PASTE_PLAIN => Some(PasteAction::PlainText(item_id)),
-        MENU_PASTE_SAFE_1LINE => Some(PasteAction::SafeOneLine(item_id)),
-        MENU_TX_JSON_PRETTY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::FormatJsonPretty,
-        }),
-        MENU_TX_JSON_MINIFY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::MinifyJson,
-        }),
-        MENU_TX_CODE_BEAUTIFY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::BeautifyCode,
-        }),
-        MENU_TX_CODE_MINIFY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::MinifyCode,
-        }),
-        MENU_TX_URL_ENCODE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::UrlEncode,
-        }),
-        MENU_TX_URL_DECODE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::UrlDecode,
-        }),
-        MENU_TX_JSON_ESCAPE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::JsonStringEscape,
-        }),
-        MENU_TX_JSON_UNESCAPE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::JsonStringUnescape,
-        }),
-        MENU_TX_HASH_SHA256 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HashSha256,
-        }),
-        MENU_TX_HASH_SHA512 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HashSha512,
-        }),
-        MENU_TX_HASH_BLAKE3 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HashBlake3,
-        }),
-        MENU_TX_HASH_MD5 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HashMd5,
-        }),
-        MENU_FILE_VERIFY_HASH => Some(PasteAction::VerifyFileHashes(item_id)),
-        MENU_TX_CAMEL => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CamelCase,
-        }),
-        MENU_TX_SNAKE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SnakeCase,
-        }),
-        MENU_TX_KEBAB => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::KebabCase,
-        }),
-        MENU_TX_PASCAL => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::PascalCase,
-        }),
-        MENU_TX_QUERY_TO_JSON => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::QueryToJson,
-        }),
-        MENU_TX_JSON_TO_QUERY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::JsonToQuery,
-        }),
-        MENU_TX_HEX_HSL => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HexToHsl,
-        }),
-        MENU_TX_HEX_OKLCH => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HexToOklch,
-        }),
-        MENU_TX_SVG_OPT => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::OptimizeSvg,
-        }),
-        MENU_TX_SVG_CSS => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SvgToCssDataUri,
-        }),
-        MENU_TX_EXTRACT_EMAILS => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ExtractEmails,
-        }),
-        MENU_TX_EXTRACT_WA => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ExtractPhonesWa,
-        }),
-        MENU_TX_MASK_PII => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::MaskPii,
-        }),
-        MENU_TX_HTML_ENT_ENC => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HtmlEntityEncode,
-        }),
-        MENU_TX_HTML_ENT_DEC => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HtmlEntityDecode,
-        }),
-        MENU_TX_SLUGIFY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SlugifySafeFilename,
-        }),
-        MENU_TX_STRIP_ENV => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::StripEnvValues,
-        }),
-        MENU_TX_CFG_JSON => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ConfigToJson,
-        }),
-        MENU_TX_CFG_YAML => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ConfigToYaml,
-        }),
-        MENU_TX_CFG_TOML => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ConfigToToml,
-        }),
-        MENU_TX_CURL_URL => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CurlExtractUrl,
-        }),
-        MENU_TX_CURL_STRIP_HDRS => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CurlStripHeaders,
-        }),
-        MENU_TX_CURL_FETCH => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CurlToFetch,
-        }),
-        MENU_TX_CURL_PY_REQ => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CurlToPythonRequests,
-        }),
-        MENU_TX_ISO_TO_UNIX => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::IsoToUnix,
-        }),
-        MENU_TX_ULID_TO_ISO => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::UlidToIso,
-        }),
-        MENU_TX_SWAP_SLASH => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SwapPathSlashes,
-        }),
-        MENU_OPEN_PATH_EXPLORER => {
+        ItemMenuCmd::Core(MenuActionId::Paste) => Some(PasteAction::Default(item_id)),
+        ItemMenuCmd::Core(MenuActionId::PastePlainText | MenuActionId::PastePathsAsText) => {
+            Some(PasteAction::PlainText(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::SafePasteOneLine) => {
+            Some(PasteAction::SafeOneLine(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::VerifyFileHashes) => {
+            Some(PasteAction::VerifyFileHashes(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::OpenPathInExplorer) => {
             let path_opt = ctx
                 .client
                 .as_mut()
                 .and_then(|c| c.get_clip_body(item_id).ok())
                 .map(|b| b.trim().trim_matches('"').to_owned());
-            if let Some(p) = path_opt
+            let safe_path = path_opt.filter(|p| {
+                !p.is_empty()
+                    && !p.contains(['\n', '\r', '\0', '"'])
+                    && !clipvaz_core::file_list::is_unc_network_path(p)
+            });
+            drop(ctx);
+            if let Some(p) = safe_path
                 && std::path::Path::new(&p).exists()
             {
                 let arg: Vec<u16> = OsStr::new(&format!("/select,\"{p}\""))
@@ -1053,155 +852,81 @@ pub(crate) fn show_item_menu_reentrant_safe(
                         SW_SHOWNORMAL,
                     );
                 }
-            } else {
-                ctx.state.notice = Some("Path not found on disk".to_owned());
+            } else if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.state.notice = Some("Path not found or blocked".to_owned());
                 ctx.invalidate();
             }
             None
         }
-        MENU_TX_AR_COPY => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::AspectRatioCopy,
-        }),
-        MENU_TX_AR_SCALE_50 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::AspectRatioScale50,
-        }),
-        MENU_TX_AR_SCALE_200 => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::AspectRatioScale200,
-        }),
-        MENU_TX_NORMALIZE_CHAT => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::NormalizeChatLog,
-        }),
-        MENU_FIN_ADD_TAX => Some(PasteAction::FinanceAddTax(item_id)),
-        MENU_FIN_SPLIT_TAX => Some(PasteAction::FinanceSplitTax(item_id)),
-        MENU_FIN_TERBILANG => Some(PasteAction::FinanceTerbilang(item_id)),
-        MENU_FIN_SWAP_US_ID => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::FinanceSwapUsId,
-        }),
-        MENU_FIN_RAW_NUM => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::FinanceRawNumber,
-        }),
-        MENU_FIN_DIRTY_SUM => Some(PasteAction::FinanceDirtySum(item_id)),
-        MENU_UNIT_CONV_RAW => Some(PasteAction::UnitConvert {
+        ItemMenuCmd::Core(MenuActionId::CopyPath) => {
+            if let Some(p) = ctx
+                .client
+                .as_mut()
+                .and_then(|c| c.get_clip_body(item_id).ok())
+                .map(|b| b.trim().to_owned())
+                .filter(|b| !b.is_empty())
+            {
+                let _ = crate::win_clipboard::write_unicode(ctx.hwnd, &p);
+                ctx.state.notice = Some("Path copied to clipboard".to_owned());
+                ctx.invalidate();
+            }
+            None
+        }
+        ItemMenuCmd::Core(MenuActionId::FinanceAddTax) => Some(PasteAction::FinanceAddTax(item_id)),
+        ItemMenuCmd::Core(MenuActionId::FinanceSplitTax) => {
+            Some(PasteAction::FinanceSplitTax(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::FinanceTerbilang) => {
+            Some(PasteAction::FinanceTerbilang(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::FinanceCopyDirtySum) => {
+            Some(PasteAction::FinanceDirtySum(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::UnitConvertRaw) => Some(PasteAction::UnitConvert {
             id: item_id,
             target_idx: None,
         }),
-        c if (MENU_UNIT_CONV_BASE..=MENU_UNIT_CONV_BASE + 5).contains(&c) => {
-            Some(PasteAction::UnitConvert {
+        ItemMenuCmd::Core(MenuActionId::UnitConvertCopy(idx)) => Some(PasteAction::UnitConvert {
+            id: item_id,
+            target_idx: Some(idx.min(5)),
+        }),
+        ItemMenuCmd::Core(MenuActionId::ImageToBase64) => Some(PasteAction::ImageToBase64(item_id)),
+        ItemMenuCmd::Core(MenuActionId::Base64ToImageFile) => {
+            Some(PasteAction::Base64ToImageFile(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::HtmlToMarkdown) => {
+            Some(PasteAction::HtmlToMarkdown(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::TableToMarkdown) => {
+            Some(PasteAction::TableToMarkdown(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::TableToCsv) => Some(PasteAction::TableToCsv(item_id)),
+        ItemMenuCmd::Core(MenuActionId::TableToCsvSemicolon) => {
+            Some(PasteAction::TableToCsvSemicolon(item_id))
+        }
+        ItemMenuCmd::Core(MenuActionId::TableToJson) => Some(PasteAction::TableToJson(item_id)),
+        ItemMenuCmd::Core(MenuActionId::TableToSqlIn) => Some(PasteAction::TableToSqlIn(item_id)),
+        ItemMenuCmd::Core(MenuActionId::PasteAsFile) => Some(PasteAction::PasteAsFile(item_id)),
+        ItemMenuCmd::Core(MenuActionId::ScanQr) => Some(PasteAction::ScanQr(item_id)),
+        ItemMenuCmd::Core(MenuActionId::ShowQr) => Some(PasteAction::ShowQr(item_id)),
+        ItemMenuCmd::SendToPhoneLan => Some(PasteAction::LanShareSend(item_id)),
+        ItemMenuCmd::Core(MenuActionId::ExtractOcr) => Some(PasteAction::ExtractOcr(item_id)),
+        ItemMenuCmd::Core(MenuActionId::ResizeImage50) => Some(PasteAction::ResizeImage50(item_id)),
+        ItemMenuCmd::Core(MenuActionId::CompressImageWebp) => {
+            Some(PasteAction::ResizeImageMaxDim {
                 id: item_id,
-                target_idx: Some(c - MENU_UNIT_CONV_BASE),
+                max_dim: 16384,
+                format: Some("webp"),
             })
         }
-        MENU_IMG_TO_BASE64 => Some(PasteAction::ImageToBase64(item_id)),
-        MENU_BASE64_TO_IMG => Some(PasteAction::Base64ToImageFile(item_id)),
-        MENU_TX_JWT_DECODE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::DecodeJwt,
-        }),
-        MENU_TX_B64_DECODE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::DecodeBase64,
-        }),
-        MENU_TX_B64_ENCODE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::EncodeBase64,
-        }),
-        MENU_TX_HEX_RGB => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::HexToRgb,
-        }),
-        MENU_TX_URL_CLEAN => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::StripUrlTracking,
-        }),
-        MENU_TX_UPPER => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::Uppercase,
-        }),
-        MENU_TX_LOWER => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::Lowercase,
-        }),
-        MENU_TX_HTML_MD => Some(PasteAction::HtmlToMarkdown(item_id)),
-        MENU_TX_TBL_MD => Some(PasteAction::TableToMarkdown(item_id)),
-        MENU_TX_TBL_CSV => Some(PasteAction::TableToCsv(item_id)),
-        MENU_TX_TBL_CSV_SEMI => Some(PasteAction::TableToCsvSemicolon(item_id)),
-        MENU_TX_TBL_JSON => Some(PasteAction::TableToJson(item_id)),
-        MENU_TX_TBL_SQL => Some(PasteAction::TableToSqlIn(item_id)),
-        MENU_TX_TRIM_LINES => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::TrimLines,
-        }),
-        MENU_TX_COLLAPSE_SPACES => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::CollapseSpaces,
-        }),
-        MENU_TX_REMOVE_BLANKS => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::RemoveBlankLines,
-        }),
-        MENU_TX_ONE_SENTENCE_LINE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::OneSentencePerLine,
-        }),
-        MENU_TX_LINE_NUMBERS => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::AddLineNumbers,
-        }),
-        MENU_TX_SORT_ASC => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SortLinesAsc,
-        }),
-        MENU_TX_DEDUP_ORDER => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::RemoveDuplicateLinesKeepOrder,
-        }),
-        MENU_TX_REVERSE_TEXT => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::ReverseText,
-        }),
-        MENU_TX_SORT_UNIQUE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SortUniqueLines,
-        }),
-        MENU_TX_JOIN_LINES => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::JoinLines,
-        }),
-        MENU_TX_UNWRAP_PDF => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::UnwrapPdfParagraphs,
-        }),
-        MENU_PASTE_AS_FILE => Some(PasteAction::PasteAsFile(item_id)),
-        MENU_IMG_SCAN_QR => Some(PasteAction::ScanQr(item_id)),
-        MENU_SHOW_QR => Some(PasteAction::ShowQr(item_id)),
-        MENU_LAN_SEND_QR => Some(PasteAction::LanShareSend(item_id)),
-        MENU_IMG_OCR => Some(PasteAction::ExtractOcr(item_id)),
-        MENU_IMG_RESIZE_50 => Some(PasteAction::ResizeImage50(item_id)),
-        MENU_IMG_COMPRESS_WEBP => Some(PasteAction::ResizeImageMaxDim {
-            id: item_id,
-            max_dim: 16384,
-            format: Some("webp"),
-        }),
-        c if (MENU_IMG_RESIZE_PRESET_BASE
-            ..MENU_IMG_RESIZE_PRESET_BASE
-                + clipvaz_core::image_dib::IMAGE_RESIZE_PRESETS.len())
-            .contains(&c) =>
-        {
-            let dim =
-                clipvaz_core::image_dib::IMAGE_RESIZE_PRESETS[c - MENU_IMG_RESIZE_PRESET_BASE];
+        ItemMenuCmd::Core(MenuActionId::ResizeImageMaxDim(dim)) => {
             Some(PasteAction::ResizeImageMaxDim {
                 id: item_id,
                 max_dim: dim,
                 format: None,
             })
         }
-        MENU_EXCLUDE_APP => {
+        ItemMenuCmd::Core(MenuActionId::ExcludeApp) => {
             if let Some(app) = source_app {
                 if let Some(client) = ctx.client.as_mut() {
                     match client.set_app_blacklisted(app.clone(), true) {
@@ -1220,24 +945,16 @@ pub(crate) fn show_item_menu_reentrant_safe(
             }
             None
         }
-        MENU_TX_TITLE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::TitleCase,
-        }),
-        MENU_TX_SENTENCE => Some(PasteAction::Transform {
-            id: item_id,
-            op: TransformOp::SentenceCase,
-        }),
-        MENU_TOGGLE_QUEUE => {
+        ItemMenuCmd::Core(MenuActionId::ToggleQueue) => {
             ctx.toggle_queue_selected();
             None
         }
-        MENU_PIN => {
+        ItemMenuCmd::Core(MenuActionId::TogglePin) => {
             ctx.toggle_pin_selected();
             ctx.invalidate();
             None
         }
-        crate::popup::MENU_WS_TOGGLE_GLOBAL => {
+        ItemMenuCmd::Core(MenuActionId::ToggleGlobal) => {
             if let Some(item) = ctx.state.selected_item().cloned()
                 && item.pinned
             {
@@ -1258,10 +975,7 @@ pub(crate) fn show_item_menu_reentrant_safe(
             }
             None
         }
-        c if (crate::popup::MENU_WS_MOVE_BASE..crate::popup::MENU_WS_MOVE_BASE + 5)
-            .contains(&c) =>
-        {
-            let idx = c - crate::popup::MENU_WS_MOVE_BASE;
+        ItemMenuCmd::MoveToWorkspace(idx) => {
             if let Some(ws) = ctx.workspaces.get(idx).cloned()
                 && let Some(client) = ctx.client.as_mut()
             {
@@ -1281,26 +995,25 @@ pub(crate) fn show_item_menu_reentrant_safe(
             }
             None
         }
-        MENU_DELETE => {
+        ItemMenuCmd::Core(MenuActionId::Delete) => {
             ctx.delete_selected();
             ctx.invalidate();
             None
         }
-        MENU_TRANSLATE_DEFAULT => Some(PasteAction::Translate {
+        ItemMenuCmd::Core(MenuActionId::TranslateDefault) => Some(PasteAction::Translate {
             id: item_id,
             target_lang: None,
         }),
-        c if (MENU_TRANSLATE_TO_BASE
-            ..MENU_TRANSLATE_TO_BASE + clipvaz_core::translation::SUPPORTED_LANGUAGES.len())
-            .contains(&c) =>
-        {
-            let idx = c - MENU_TRANSLATE_TO_BASE;
-            Some(PasteAction::Translate {
+        ItemMenuCmd::TranslateTo(idx) => clipvaz_core::translation::SUPPORTED_LANGUAGES
+            .get(idx)
+            .map(|lang| PasteAction::Translate {
                 id: item_id,
-                target_lang: Some(clipvaz_core::translation::SUPPORTED_LANGUAGES[idx].code),
-            })
-        }
-        _ => None,
+                target_lang: Some(lang.code),
+            }),
+        ItemMenuCmd::Core(_)
+        | ItemMenuCmd::PasteFormat(_)
+        | ItemMenuCmd::ExtractValue(_)
+        | ItemMenuCmd::ClipNote => None,
     }
 }
 
@@ -1376,7 +1089,7 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
     cell: &RefCell<WindowCtx>,
     anchor_client_rect: windows_sys::Win32::Foundation::RECT,
 ) {
-    let (hwnd, dpi, dark, palette, workspaces, active_id, pres) = {
+    let (hwnd, dpi, dark, palette, workspaces, active_id, pres, in_settings) = {
         let mut ctx = cell.borrow_mut();
         ctx.in_menu = true;
         (
@@ -1387,13 +1100,21 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
             ctx.workspaces.clone(),
             ctx.active_workspace_id.clone(),
             ctx.presentation,
+            matches!(
+                ctx.view_stack.current(),
+                crate::view_router::Route::Settings
+            ),
         )
     };
+    let mut cmds = MenuCommandTable::default();
     let mut items = Vec::new();
     for (idx, ws) in workspaces.iter().enumerate().take(5) {
         items.push(
-            MenuItem::action(crate::popup::MENU_WS_SWITCH_BASE + idx, ws.name.clone())
-                .checked(ws.id == active_id),
+            MenuItem::action(
+                cmds.register(WorkspaceMenuCmd::Switch(idx)),
+                ws.name.clone(),
+            )
+            .checked(ws.id == active_id),
         );
     }
     if !items.is_empty() {
@@ -1401,16 +1122,16 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
     }
     items.push(
         MenuItem::action(
-            crate::popup::MENU_WS_CLEAN_TOGGLE,
+            cmds.register(WorkspaceMenuCmd::CleanToggle),
             "Clean / Share-Screen Mode",
         )
-        .with_icon("\u{E706}")
+        .with_icon("\u{ED1A}")
         .checked(pres.active),
     );
     if pres.active {
         items.push(
             MenuItem::action(
-                crate::popup::MENU_WS_CLEAN_PINS,
+                cmds.register(WorkspaceMenuCmd::CleanPins),
                 "Show Favorites & Templates",
             )
             .checked(pres.allow_pins_templates),
@@ -1419,23 +1140,37 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
     items.push(MenuItem::Separator);
     if workspaces.len() < clipvaz_core::workspace::MAX_WORKSPACES {
         items.push(
-            MenuItem::action(crate::popup::MENU_WS_ADD, "+ Add Workspace").with_icon("\u{E710}"),
+            MenuItem::action(cmds.register(WorkspaceMenuCmd::Add), "Add Workspace")
+                .with_icon("\u{E710}"),
         );
     }
     items.push(
-        MenuItem::action(crate::popup::MENU_WS_RENAME, "Rename Active…").with_icon("\u{E8AC}"),
+        MenuItem::action(cmds.register(WorkspaceMenuCmd::Rename), "Rename Active…")
+            .with_icon("\u{E8AC}"),
     );
-    items.push(MenuItem::action(crate::popup::MENU_WS_COLOR, "Change Color").with_icon("\u{E790}"));
+    items.push(
+        MenuItem::action(cmds.register(WorkspaceMenuCmd::Color), "Change Color")
+            .with_icon("\u{E790}"),
+    );
     if active_id != clipvaz_core::workspace::DEFAULT_WORKSPACE_ID {
         items.push(
-            MenuItem::action(crate::popup::MENU_WS_DEL_MOVE, "Delete Workspace…")
-                .with_icon("\u{E74D}")
-                .destructive(),
+            MenuItem::action(
+                cmds.register(WorkspaceMenuCmd::DeleteMove),
+                "Delete Workspace…",
+            )
+            .with_icon("\u{E74D}")
+            .destructive(),
         );
     }
-    items.push(
-        MenuItem::action(crate::popup::MENU_WS_MANAGE, "Manage in Settings…").with_icon("\u{E713}"),
-    );
+    if !in_settings {
+        items.push(
+            MenuItem::action(
+                cmds.register(WorkspaceMenuCmd::Manage),
+                "Manage in Settings…",
+            )
+            .with_icon("\u{E713}"),
+        );
+    }
 
     let mut pt = windows_sys::Win32::Foundation::POINT {
         x: anchor_client_rect.left,
@@ -1447,20 +1182,17 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
     let chosen = show_fluent_menu(hwnd, pt.x, pt.y, dpi, dark, palette, items);
     let mut ctx = cell.borrow_mut();
     ctx.in_menu = false;
-    match chosen {
-        c if (crate::popup::MENU_WS_SWITCH_BASE..crate::popup::MENU_WS_SWITCH_BASE + 5)
-            .contains(&c) =>
-        {
-            let idx = c - crate::popup::MENU_WS_SWITCH_BASE;
+    match cmds.take(chosen) {
+        Some(WorkspaceMenuCmd::Switch(idx)) => {
             if let Some(ws) = workspaces.get(idx) {
                 ctx.switch_workspace_safe(&ws.id);
             }
         }
-        crate::popup::MENU_WS_CLEAN_TOGGLE => ctx.toggle_presentation_mode(None),
-        crate::popup::MENU_WS_CLEAN_PINS => {
+        Some(WorkspaceMenuCmd::CleanToggle) => ctx.toggle_presentation_mode(None),
+        Some(WorkspaceMenuCmd::CleanPins) => {
             ctx.toggle_presentation_mode(Some(!pres.allow_pins_templates));
         }
-        crate::popup::MENU_WS_ADD => {
+        Some(WorkspaceMenuCmd::Add) => {
             ctx.hide_preview();
             ctx.view_stack
                 .open_overlay(crate::view_router::OverlaySheet::WorkspaceName(
@@ -1476,7 +1208,7 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
             ctx.sync_subview_controls();
             ctx.invalidate();
         }
-        crate::popup::MENU_WS_RENAME => {
+        Some(WorkspaceMenuCmd::Rename) => {
             if let Some(cur) = workspaces.iter().find(|w| w.id == active_id).cloned() {
                 ctx.hide_preview();
                 ctx.view_stack
@@ -1492,7 +1224,7 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
                 ctx.invalidate();
             }
         }
-        crate::popup::MENU_WS_COLOR => {
+        Some(WorkspaceMenuCmd::Color) => {
             if let Some(cur) = workspaces.iter().find(|w| w.id == active_id).cloned() {
                 let next =
                     clipvaz_core::workspace::WorkspaceAccent::from_str_lossy(&cur.accent_color)
@@ -1508,7 +1240,7 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
                 ctx.invalidate();
             }
         }
-        crate::popup::MENU_WS_DEL_MOVE => {
+        Some(WorkspaceMenuCmd::DeleteMove) => {
             let ws_name = workspaces
                 .iter()
                 .find(|w| w.id == active_id)
@@ -1526,10 +1258,10 @@ pub(crate) fn show_workspace_footer_popover_reentrant_safe(
                 },
             });
         }
-        crate::popup::MENU_WS_MANAGE => {
+        Some(WorkspaceMenuCmd::Manage) => {
             ctx.push_route(crate::view_router::Route::Settings);
         }
-        _ => {}
+        None => {}
     }
 }
 
@@ -1550,12 +1282,12 @@ pub(crate) fn finish_bg_op_reentrant_safe(cell: &RefCell<WindowCtx>, outcome: Bg
                         )
                     } != 0;
                 let matches_preview = match source_clip_id {
-                    Some(src) => ctx.preview_clip_id == Some(src),
+                    Some(src) => ctx.preview.clip_id == Some(src),
                     None => true,
                 };
                 if preview_visible
                     && matches_preview
-                    && let Some(cid) = ctx.preview_clip_id
+                    && let Some(cid) = ctx.preview.clip_id
                 {
                     let lbl = notice.as_deref().unwrap_or("Result ready");
                     ctx.apply_preview_transform(cid, lbl, text.clone());
@@ -1605,7 +1337,7 @@ pub(crate) fn finish_bg_op_reentrant_safe(cell: &RefCell<WindowCtx>, outcome: Bg
                 let fmt_up = info.format.to_uppercase();
                 let mut ctx = cell.borrow_mut();
                 if copied {
-                    ctx.preview_copied_key =
+                    ctx.preview.copied_key =
                         Some(("img_webp".to_owned(), std::time::Instant::now()));
                     unsafe {
                         SetTimer(
@@ -1677,7 +1409,7 @@ pub(crate) fn finish_bg_op_reentrant_safe(cell: &RefCell<WindowCtx>, outcome: Bg
                 && unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(ctx.preview_hwnd)
                 } != 0;
-            if preview_visible && ctx.preview_clip_id == Some(clip_id) && !core_doc.is_empty() {
+            if preview_visible && ctx.preview.clip_id == Some(clip_id) && !core_doc.is_empty() {
                 let words = core_doc.word_count();
                 ctx.redact_mode = false;
                 ctx.ocr_overlay = Some(crate::view_router::OcrOverlayState {
@@ -1719,6 +1451,43 @@ pub(crate) fn finish_bg_op_reentrant_safe(cell: &RefCell<WindowCtx>, outcome: Bg
                 };
                 ctx.push_route(crate::view_router::Route::OcrView(state));
             }
+        }
+        BgOpOutcome::WavConvertPromptReady {
+            clip_id,
+            path,
+            mode,
+            badge,
+            duration_ms,
+        } => {
+            let mut ctx = cell.borrow_mut();
+            if let Some(dur) = duration_ms {
+                let mut cache = ctx.preview_media_meta_cache.borrow_mut();
+                if cache.len() >= 32 {
+                    cache.clear();
+                }
+                cache.insert(path.clone(), (badge, Some(dur)));
+                drop(cache);
+                let end_s = format!("{:02}:{:02}", (dur / 1000) / 60, (dur / 1000) % 60);
+                ctx.hide_preview();
+                ctx.dismiss_autocomplete();
+                ctx.view_stack
+                    .open_overlay(crate::view_router::OverlaySheet::ConvertPrompt(
+                        crate::view_router::ConvertPromptState {
+                            clip_id,
+                            path,
+                            mode,
+                            arg1: "00:00".to_owned(),
+                            arg2: end_s,
+                            duration_ms: dur,
+                            max_pages: None,
+                            error: None,
+                        },
+                    ));
+                ctx.sync_subview_controls();
+            } else {
+                ctx.state.notice = Some("Unsupported or unreadable WAV header".to_owned());
+            }
+            ctx.invalidate();
         }
         BgOpOutcome::Notice(msg) => {
             let mut ctx = cell.borrow_mut();
@@ -2179,7 +1948,7 @@ fn paste_clip_reentrant_safe_inner(
     let (hwnd, preview_hwnd, target_hwnd, target_pid, observed_sequence, mini_mode) = {
         let mut ctx = cell.borrow_mut();
         if ctx.client.is_none() {
-            ctx.state.mark_disconnected();
+            ctx.begin_auto_reconnect(true);
             return;
         }
         ctx.record_paste_frecency(clip_id);
@@ -2303,7 +2072,7 @@ pub(crate) fn paste_text_reentrant_safe(cell: &RefCell<WindowCtx>, text: String)
     let (hwnd, preview_hwnd, target_hwnd, target_pid, observed_sequence, mini_mode) = {
         let mut ctx = cell.borrow_mut();
         if ctx.client.is_none() {
-            ctx.state.mark_disconnected();
+            ctx.begin_auto_reconnect(true);
             return;
         }
         ctx.in_menu = true;
@@ -2361,7 +2130,7 @@ fn paste_as_file_reentrant_safe(
     let (hwnd, preview_hwnd, target_hwnd, target_pid, observed_sequence, mini_mode) = {
         let mut ctx = cell.borrow_mut();
         if ctx.client.is_none() {
-            ctx.state.mark_disconnected();
+            ctx.begin_auto_reconnect(true);
             return;
         }
         ctx.in_menu = true;
@@ -2498,7 +2267,7 @@ pub(crate) fn show_template_menu_reentrant_safe(
     screen_x: i32,
     screen_y: i32,
 ) {
-    let (hwnd, dpi, dark, palette, items) = {
+    let (hwnd, dpi, dark, palette, items, cmds) = {
         let mut ctx = cell.borrow_mut();
         let is_top = ctx.is_template_top(template_id);
         let is_id = ctx.state.is_id();
@@ -2508,38 +2277,46 @@ pub(crate) fn show_template_menu_reentrant_safe(
             (false, false) => "Keep at Top",
             (false, true) => "Tahan di Atas",
         };
+        let mut cmds = MenuCommandTable::default();
         let items = vec![
-            MenuItem::action(MENU_TEMPLATE_USE, "Use")
+            MenuItem::action(cmds.register(TemplateMenuCmd::Use), "Use")
                 .with_icon("\u{E77F}")
                 .with_shortcut("Enter"),
-            MenuItem::action(MENU_TEMPLATE_KEEP_TOP, keep_label)
+            MenuItem::action(cmds.register(TemplateMenuCmd::KeepTop), keep_label)
                 .with_icon("\u{E898}")
                 .checked(is_top),
-            MenuItem::action(MENU_TEMPLATE_EDIT, "Edit…").with_icon("\u{E70F}"),
+            MenuItem::action(cmds.register(TemplateMenuCmd::Edit), "Edit…").with_icon("\u{E70F}"),
             MenuItem::Separator,
-            MenuItem::action(MENU_TEMPLATE_DELETE, "Delete")
+            MenuItem::action(cmds.register(TemplateMenuCmd::Delete), "Delete")
                 .with_icon("\u{E74D}")
                 .with_shortcut("Del")
                 .destructive(),
         ];
         ctx.in_menu = true;
-        (ctx.hwnd, ctx.effective_dpi(), ctx.dark, ctx.palette, items)
+        (
+            ctx.hwnd,
+            ctx.effective_dpi(),
+            ctx.dark,
+            ctx.palette,
+            items,
+            cmds,
+        )
     };
     let cmd = show_fluent_menu(hwnd, screen_x, screen_y, dpi, dark, palette, items);
     {
         let mut ctx = cell.borrow_mut();
         ctx.in_menu = false;
     }
-    match cmd {
-        MENU_TEMPLATE_USE => use_template_reentrant_safe(cell, template_id),
-        MENU_TEMPLATE_KEEP_TOP => cell.borrow_mut().toggle_template_top(template_id),
-        MENU_TEMPLATE_EDIT => edit_template_reentrant_safe(cell, template_id),
-        MENU_TEMPLATE_DELETE => {
+    match cmds.take(cmd) {
+        Some(TemplateMenuCmd::Use) => use_template_reentrant_safe(cell, template_id),
+        Some(TemplateMenuCmd::KeepTop) => cell.borrow_mut().toggle_template_top(template_id),
+        Some(TemplateMenuCmd::Edit) => edit_template_reentrant_safe(cell, template_id),
+        Some(TemplateMenuCmd::Delete) => {
             let mut ctx = cell.borrow_mut();
             ctx.state.selected_template_id = Some(template_id);
             ctx.delete_selected_template();
         }
-        _ => {}
+        None => {}
     }
 }
 
@@ -2822,7 +2599,7 @@ pub(crate) fn execute_smart_chip_action_reentrant_safe(
                             let has_preview = cell
                                 .try_borrow()
                                 .ok()
-                                .is_some_and(|c| c.preview_text.contains(&value));
+                                .is_some_and(|c| c.preview.text.contains(&value));
                             if has_preview {
                                 items.push(crate::fluent_menu::MenuItem::action(
                                     rep_id,
@@ -2841,9 +2618,9 @@ pub(crate) fn execute_smart_chip_action_reentrant_safe(
                                 );
                             } else if chosen == rep_id {
                                 let replaced = cell.try_borrow().ok().and_then(|c| {
-                                    let pos = c.preview_text.find(&value)?;
+                                    let pos = c.preview.text.find(&value)?;
                                     clipvaz_core::unit_engine::replace_span_in_text(
-                                        &c.preview_text,
+                                        &c.preview.text,
                                         pos,
                                         pos + value.len(),
                                         &bundle.targets[0].copy_value,
@@ -2867,7 +2644,7 @@ pub(crate) fn execute_smart_chip_action_reentrant_safe(
                 let (text, preview_open) = {
                     let mut ctx = cell.borrow_mut();
                     let open = !ctx.preview_hwnd.is_null()
-                        && ctx.preview_clip_id == Some(clip_id)
+                        && ctx.preview.clip_id == Some(clip_id)
                         && unsafe {
                             windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(
                                 ctx.preview_hwnd,
@@ -3940,26 +3717,6 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                     }
                     ctx.invalidate();
                 }
-                ConfirmAction::ToggleWinVOverride { enable } => {
-                    let mut ctx = cell.borrow_mut();
-                    if let Some(client) = ctx.client.as_mut() {
-                        match client.set_win_v_override(enable) {
-                            Ok(_) => {
-                                ctx.settings_cache.win_v_override = enable;
-                                ctx.state.notice = Some(if enable {
-                                    "Win+V shortcut enabled".to_owned()
-                                } else {
-                                    "Win+V restored to Windows default".to_owned()
-                                });
-                            }
-                            Err(_) => {
-                                ctx.state.notice =
-                                    Some("Could not update Win+V shortcut".to_owned());
-                            }
-                        }
-                    }
-                    ctx.invalidate();
-                }
                 ConfirmAction::ExportConfigPack => {
                     let hwnd = cell.borrow().hwnd;
                     if let Some(path) = pick_json_file_path(hwnd, true) {
@@ -4041,7 +3798,7 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                                 ctx.active_workspace_id = act;
                                 ctx.presentation = pr;
                                 ctx.state.selected_id = None;
-                                ctx.preview_clip_id = None;
+                                ctx.preview.clip_id = None;
                                 ctx.hide_preview();
                                 ctx.refresh_query();
                                 ctx.state.notice =
@@ -4185,51 +3942,52 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             ctx.invalidate();
         }
         SubViewHit::SettingsCycleHotkey => {
-            const PRESETS: [(&str, &str); 4] = [
-                ("ctrl_shift_v", "Ctrl + Shift + V"),
-                ("alt_v", "Alt + V"),
-                ("ctrl_alt_v", "Ctrl + Alt + V"),
-                ("win_shift_v", "Win + Shift + V"),
-            ];
-            let cur = cell.borrow().settings_cache.hotkey_preset.clone();
-            let items: Vec<MenuItem> = PRESETS
+            let (cur, conflicted) = {
+                let mut ctx = cell.borrow_mut();
+                let probed = ctx
+                    .client
+                    .as_mut()
+                    .and_then(|c| c.probe_hotkey_conflicts().ok())
+                    .unwrap_or_default();
+                (ctx.settings_cache.hotkey_preset.clone(), probed)
+            };
+            let labels: Vec<String> = clipvaz_protocol::HotkeyPreset::ALL
                 .iter()
+                .map(|preset| {
+                    if conflicted.iter().any(|c| c == preset.as_slug()) {
+                        format!("{} (In use)", preset.label())
+                    } else {
+                        preset.label().to_owned()
+                    }
+                })
+                .collect();
+            let items: Vec<MenuItem> = clipvaz_protocol::HotkeyPreset::ALL
+                .iter()
+                .zip(labels.iter())
                 .enumerate()
-                .map(|(i, (k, lbl))| MenuItem::action(i + 1, *lbl).checked(*k == cur))
+                .map(|(i, (preset, lbl))| {
+                    MenuItem::action(i + 1, lbl.as_str()).checked(preset.as_slug() == cur)
+                })
                 .collect();
             let chosen = show_settings_dropdown_reentrant_safe(cell, items);
-            if chosen >= 1 && chosen <= PRESETS.len() {
-                let (next_key, next_lbl) = PRESETS[chosen - 1];
+            if chosen >= 1 && chosen <= clipvaz_protocol::HotkeyPreset::ALL.len() {
+                let preset = clipvaz_protocol::HotkeyPreset::ALL[chosen - 1];
+                let (next_key, next_lbl) = (preset.as_slug(), preset.label());
                 let mut ctx = cell.borrow_mut();
                 if let Some(client) = ctx.client.as_mut() {
                     match client.set_hotkey_preset(next_key) {
                         Ok(_) => {
                             ctx.settings_cache.hotkey_preset = next_key.to_owned();
-                            ctx.state.notice = Some(format!("Open shortcut set to {next_lbl}"));
+                            ctx.settings_cache.hotkey_conflict = false;
+                            ctx.state.notice = Some(format!("Shortcut set to {next_lbl}"));
                         }
                         Err(_) => {
                             ctx.state.notice = Some(format!("{next_lbl} unavailable or in use"));
                         }
                     }
+                    ctx.invalidate();
                 }
-                ctx.invalidate();
             }
-        }
-        SubViewHit::SettingsToggleWinV => {
-            let mut ctx = cell.borrow_mut();
-            let enable = !ctx.settings_cache.win_v_override;
-            ctx.open_confirm_sheet(crate::view_router::ConfirmSheetState {
-                title: "Use Win+V Shortcut".to_owned(),
-                body: if enable {
-                    "Replace Windows built-in Win+V clipboard with Clipvaz?".to_owned()
-                } else {
-                    "Restore Windows default Win+V clipboard?".to_owned()
-                },
-                confirm_label: if enable { "Enable" } else { "Restore" }.to_owned(),
-                cancel_label: Some("Cancel".to_owned()),
-                destructive: false,
-                action: ConfirmAction::ToggleWinVOverride { enable },
-            });
         }
         SubViewHit::SettingsToggleLocale => {
             let is_id = cell.borrow().state.is_id();
@@ -4542,8 +4300,8 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             {
                 match client.set_clip_note(cid, note.clone()) {
                     Ok(_) => {
-                        if ctx.preview_clip_id == Some(cid) {
-                            ctx.preview_note = (!note.is_empty()).then_some((cid, note.clone()));
+                        if ctx.preview.clip_id == Some(cid) {
+                            ctx.preview.note = (!note.is_empty()).then_some((cid, note.clone()));
                         }
                         if let Some(it) = ctx.state.items.iter_mut().find(|i| i.id == cid) {
                             it.note = (!note.is_empty()).then_some(note.clone());
@@ -4657,7 +4415,7 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                         (String::new(), arg1, String::new())
                     }
                 };
-                if ctx.preview_clip_id != Some(prompt_cid) && prompt_cid != 0 {
+                if ctx.preview.clip_id != Some(prompt_cid) && prompt_cid != 0 {
                     ctx.view_stack.close_overlay();
                     ctx.sync_subview_controls();
                     ctx.state.notice = Some("Selection changed — reopen prompt".to_owned());
@@ -4801,6 +4559,22 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             ctx.sync_subview_controls();
             ctx.invalidate();
         }
+        SubViewHit::SetTextRetentionDays(days) => {
+            let mut ctx = cell.borrow_mut();
+            let md = ctx.settings_cache.retention_media_days;
+            let mi = ctx.settings_cache.retention_max_items;
+            if let Some(client) = ctx.client.as_mut()
+                && client.set_retention_policy(days, md, mi).is_ok()
+            {
+                ctx.settings_cache.retention_text_days = days;
+                ctx.state.notice = Some(if days == 0 {
+                    "Text history set to Unlimited".to_owned()
+                } else {
+                    format!("Keep text history for {days} days")
+                });
+            }
+            ctx.invalidate();
+        }
         SubViewHit::SettingsCycleTextRetention | SubViewHit::SettingsCycleMediaRetention => {
             const DAYS: &[(u32, &str)] = &[
                 (7, "7 days"),
@@ -4809,7 +4583,7 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
                 (90, "90 days"),
                 (180, "180 days"),
                 (365, "365 days"),
-                (0, "Forever"),
+                (0, "Unlimited"),
             ];
             let is_text = matches!(hit, SubViewHit::SettingsCycleTextRetention);
             let cur = {
@@ -4881,13 +4655,14 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             let is_export = matches!(hit, SubViewHit::SettingsBackupMenu);
             let items = if is_export {
                 vec![
-                    MenuItem::action(1, "Save Protected Backup… (.clipvaz)"),
-                    MenuItem::action(2, "Export Settings (JSON)"),
+                    MenuItem::action(1, "Save Protected Backup… (.clipvaz)").with_icon("\u{E72E}"),
+                    MenuItem::action(2, "Export Settings (JSON)").with_icon("\u{EDE1}"),
                 ]
             } else {
                 vec![
-                    MenuItem::action(1, "Restore Protected Backup… (.clipvaz)"),
-                    MenuItem::action(2, "Import Settings (JSON)"),
+                    MenuItem::action(1, "Restore Protected Backup… (.clipvaz)")
+                        .with_icon("\u{E72E}"),
+                    MenuItem::action(2, "Import Settings (JSON)").with_icon("\u{E8E5}"),
                 ]
             };
             let chosen = show_settings_dropdown_reentrant_safe(cell, items);
@@ -5096,16 +4871,26 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
         }
         SubViewHit::SettingsClearHistory => {
             let mut ctx = cell.borrow_mut();
-            let impact = ctx.client.as_mut().and_then(|c| c.get_clear_impact().ok());
-            if let Some((rev, clips, pinned)) = impact {
-                ctx.open_confirm_sheet(crate::view_router::ConfirmSheetState {
-                    title: "Clear Clipboard History".to_owned(),
-                    body: format!("Remove {clips} clip(s)? ({pinned} favorite(s) stay safe)"),
-                    confirm_label: "Clear".to_owned(),
-                    cancel_label: Some("Cancel".to_owned()),
-                    destructive: true,
-                    action: ConfirmAction::ClearHistory { rev },
-                });
+            match ctx.client.as_mut().map(|c| c.get_clear_impact()) {
+                Some(Ok((rev, clips, pinned))) => {
+                    ctx.open_confirm_sheet(crate::view_router::ConfirmSheetState {
+                        title: "Clear Clipboard History".to_owned(),
+                        body: format!("Remove {clips} clip(s)? ({pinned} favorite(s) stay safe)"),
+                        confirm_label: "Clear".to_owned(),
+                        cancel_label: Some("Cancel".to_owned()),
+                        destructive: true,
+                        action: ConfirmAction::ClearHistory { rev },
+                    });
+                }
+                Some(Err(_)) => {
+                    ctx.state.notice = Some("Could not load history count — try again".to_owned());
+                    ctx.invalidate();
+                }
+                None => {
+                    ctx.state.notice =
+                        Some("Background service unavailable — try again".to_owned());
+                    ctx.invalidate();
+                }
             }
         }
         SubViewHit::SettingsOpenOnboarding => {
@@ -5123,6 +4908,54 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             let mut ctx = cell.borrow_mut();
             ctx.legal_scroll_px = 0;
             ctx.push_route(Route::LegalDoc(clipvaz_core::legal::LegalDocKind::Terms));
+        }
+        SubViewHit::SettingsUpdateAction => {
+            let mut ctx = cell.borrow_mut();
+            let should_close = ctx.trigger_update_action_ui();
+            if should_close {
+                ctx.close_for_update();
+            }
+        }
+        SubViewHit::SettingsToggleAutoUpdate => {
+            let mut ctx = cell.borrow_mut();
+            let next = !ctx.settings_cache.update_status.auto_check_enabled;
+            let res = ctx.client.as_mut().map(|c| c.set_auto_update_enabled(next));
+            match res {
+                Some(Ok(st)) => {
+                    ctx.settings_cache.update_status = st;
+                    ctx.state.notice = Some(if next {
+                        "Automatic update checks enabled (daily)".to_owned()
+                    } else {
+                        "Automatic update checks disabled".to_owned()
+                    });
+                }
+                Some(Err(err)) => {
+                    ctx.state.notice = Some(crate::update_ui::format_client_error(
+                        "save update preference",
+                        &err,
+                    ));
+                }
+                None => {
+                    ctx.state.notice =
+                        Some("Daemon unavailable — cannot save update preference".to_owned());
+                }
+            }
+            ctx.invalidate();
+        }
+        SubViewHit::SettingsOpenReleasePage => {
+            let url = cell
+                .borrow()
+                .settings_cache
+                .update_status
+                .release_url
+                .clone()
+                .unwrap_or_else(|| crate::update_ui::DEFAULT_RELEASES_URL.to_owned());
+            let ok = open_safe_url(&url);
+            let mut ctx = cell.borrow_mut();
+            if !ok {
+                ctx.state.notice = Some("Could not open release page".to_owned());
+                ctx.invalidate();
+            }
         }
         SubViewHit::LegalDocSwitch(kind) => {
             let mut ctx = cell.borrow_mut();
@@ -5164,11 +4997,23 @@ pub(crate) fn execute_subview_hit_reentrant_safe(
             ctx.invalidate();
         }
         SubViewHit::OnboardingSkip | SubViewHit::OnboardingDone => {
+            let select_sample = matches!(hit, SubViewHit::OnboardingDone);
             let mut ctx = cell.borrow_mut();
             ctx.onboarding_completed = true;
+            ctx.state.notice = None;
             ctx.persist_ui_prefs();
             let _ = ctx.pop_route();
             ctx.refresh_query();
+            if select_sample
+                && let Some(sample_id) = ctx
+                    .state
+                    .items
+                    .iter()
+                    .find(|i| i.preview.contains("#10B981"))
+                    .map(|i| i.id)
+            {
+                ctx.state.selected_id = Some(sample_id);
+            }
             ctx.invalidate();
         }
         SubViewHit::OnboardingSeedSamples => {
@@ -5215,6 +5060,41 @@ fn show_settings_dropdown_reentrant_safe(cell: &RefCell<WindowCtx>, items: Vec<M
     let chosen = show_fluent_menu(owner, pt.x, pt.y + 6, dpi, dark, palette, items);
     cell.borrow_mut().in_menu = false;
     chosen
+}
+
+/// Opens a compact OCR copy-format dropdown (`All Lines`, `Table TSV`, `Single-Line`).
+pub(crate) fn show_ocr_copy_menu_reentrant_safe(cell: &RefCell<WindowCtx>) {
+    let items = vec![
+        MenuItem::action(1, "Copy All (Lines)"),
+        MenuItem::action(2, "Copy as Table (TSV)"),
+        MenuItem::action(3, "Copy Single-Line"),
+    ];
+    let chosen = show_settings_dropdown_reentrant_safe(cell, items);
+    if !(1..=3).contains(&chosen) {
+        return;
+    }
+    let (text_opt, notice) = {
+        let ctx = cell.borrow();
+        let text = ctx.ocr_overlay.as_ref().map(|ov| match chosen {
+            2 => clipvaz_core::ocr_layout::extract_table_tsv(&ov.doc),
+            3 => clipvaz_core::ocr_layout::extract_single_line_text(&ov.doc),
+            _ => clipvaz_core::ocr_layout::extract_all_text(&ov.doc),
+        });
+        let label = match chosen {
+            2 => "Copied OCR table (TSV)",
+            3 => "Copied OCR single-line",
+            _ => "Copied all extracted text",
+        };
+        (text, label)
+    };
+    if let Some(txt) = text_opt
+        && !txt.is_empty()
+    {
+        copy_text_only_reentrant_safe(cell, txt);
+        let mut ctx = cell.borrow_mut();
+        ctx.state.notice = Some(notice.to_owned());
+        ctx.invalidate();
+    }
 }
 
 /// Opens the in-workflow OCR Engine Switcher dropdown (`Auto`, `Fast`, `Accurate`) and optionally
@@ -5334,6 +5214,77 @@ pub(crate) fn slice_utf16_range(text_raw: &str, start_u16: u32, end_u16: u32) ->
 #[cfg(test)]
 mod subview_helper_tests {
     use super::slice_utf16_range;
+
+    #[test]
+    fn menu_command_table_maps_one_based_handles_and_rejects_cancel_or_oob() {
+        let mut table = super::MenuCommandTable::default();
+        let h1 = table.register("first");
+        let h2 = table.register("second");
+        assert_eq!((h1, h2), (1, 2));
+        assert_eq!(table.take(0), None);
+        let mut table = super::MenuCommandTable::default();
+        let _ = table.register("first");
+        let h2 = table.register("second");
+        assert_eq!(table.take(99), None);
+        let mut table = super::MenuCommandTable::default();
+        let _ = table.register("first");
+        let _ = table.register("second");
+        assert_eq!(table.take(h2), Some("second"));
+    }
+
+    #[test]
+    fn render_resolved_sections_handles_move_to_workspace_without_double_separators() {
+        use clipvaz_core::context_menu::{
+            MenuClipContext, MenuSettingsContext, MenuTargetContext, resolve_context_menu,
+        };
+        let clip = MenuClipContext {
+            kind: clipvaz_core::ClipKind::Text,
+            text: "hello world",
+            is_sensitive: false,
+            is_pinned: false,
+            in_queue: false,
+            in_session_view: false,
+            is_global: false,
+            is_image_file: false,
+            is_pdf_file: false,
+            file_exists: true,
+            has_source_ref: false,
+            source_app: None,
+            shift_insert_enabled: false,
+            ocr_available: false,
+            qr_available: false,
+        };
+        let settings = MenuSettingsContext {
+            workspace_count: 2,
+            ..Default::default()
+        };
+        let sections = resolve_context_menu(&clip, MenuTargetContext::default(), settings);
+        let mut cmds = super::MenuCommandTable::default();
+        let empty_rendered = super::render_resolved_sections(&sections, "en", &[], &mut cmds);
+        assert!(!matches!(
+            empty_rendered.last(),
+            Some(crate::fluent_menu::MenuItem::Separator)
+        ));
+        assert!(!empty_rendered.windows(2).any(|w| {
+            matches!(
+                (&w[0], &w[1]),
+                (
+                    crate::fluent_menu::MenuItem::Separator,
+                    crate::fluent_menu::MenuItem::Separator
+                )
+            )
+        }));
+        let ws_sub = vec![crate::fluent_menu::MenuItem::action(
+            cmds.register(super::ItemMenuCmd::MoveToWorkspace(1)),
+            "Work",
+        )];
+        let with_ws = super::render_resolved_sections(&sections, "en", &ws_sub, &mut cmds);
+        assert!(with_ws.iter().any(|mi| matches!(
+            mi,
+            crate::fluent_menu::MenuItem::Submenu { label, items, .. }
+                if label == "Move to Workspace" && items.len() == 1
+        )));
+    }
 
     #[test]
     fn slice_utf16_range_matches_richedit_multiline_and_emoji_offsets() {
