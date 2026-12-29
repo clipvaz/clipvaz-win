@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! `clipvaz-ui` presentation composition root.
 //! Communicates with `clipvaz-daemon` exclusively through `clipvaz-protocol`.
 //! Never opens storage directly and never terminates the daemon on UI exit.
@@ -47,6 +48,8 @@ mod selection_bar;
 mod sticker;
 #[cfg(windows)]
 mod subview_ui;
+#[cfg(windows)]
+mod tray_menu;
 mod ui_prefs;
 #[cfg(windows)]
 mod view_router;
@@ -60,6 +63,36 @@ use clipvaz_protocol::PROTOCOL_VERSION;
 const DEFAULT_INSTANCE: &str = "v1";
 const DEFAULT_PAGE_LIMIT: u32 = 20;
 
+fn attach_parent_console_for_cli() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+            fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const INVALID_HANDLE: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+        let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if out.is_null() || out == INVALID_HANDLE {
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+fn print_out_safe(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn print_err_safe(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut instance_key = DEFAULT_INSTANCE.to_owned();
@@ -68,7 +101,8 @@ fn main() -> ExitCode {
     while i < raw_args.len() {
         if raw_args[i] == "--instance" {
             let Some(key) = raw_args.get(i + 1) else {
-                eprintln!("clipvaz-ui: missing key after --instance");
+                attach_parent_console_for_cli();
+                print_err_safe("clipvaz-ui: missing key after --instance");
                 return ExitCode::from(1);
             };
             instance_key = key.clone();
@@ -81,7 +115,8 @@ fn main() -> ExitCode {
 
     match args.first().map(String::as_str) {
         Some("--check") if args.len() == 1 => {
-            println!("clipvaz-ui ok protocol=v{PROTOCOL_VERSION}");
+            attach_parent_console_for_cli();
+            print_out_safe(&format!("clipvaz-ui ok protocol=v{PROTOCOL_VERSION}"));
             ExitCode::SUCCESS
         }
         Some("--status") if args.len() == 1 => run_connected(&instance_key, |client| {
@@ -165,16 +200,76 @@ fn main() -> ExitCode {
             }
         }
         #[cfg(windows)]
-        Some("--popup-smoke") if args.len() == 1 => match popup::run_popup(true, &instance_key) {
-            Ok((acrylic, count)) => {
-                println!("clipvaz-ui popup ok acrylic={acrylic} count={count}");
-                ExitCode::SUCCESS
+        Some("--tray-menu") if args.len() == 3 => {
+            let (Ok(x), Ok(y)) = (args[1].parse::<i32>(), args[2].parse::<i32>()) else {
+                attach_parent_console_for_cli();
+                print_err_safe("clipvaz-ui: invalid tray menu coordinates");
+                return ExitCode::from(1);
+            };
+            match tray_menu::run_tray_menu_standalone(&instance_key, x, y) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: tray menu failed: {msg}"));
+                    ExitCode::from(1)
+                }
             }
-            Err(msg) => {
-                eprintln!("clipvaz-ui: popup failed: {msg}");
-                ExitCode::from(1)
+        }
+        #[cfg(windows)]
+        Some("--open-settings") if args.len() == 1 => {
+            match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::Settings) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
+        #[cfg(windows)]
+        Some("--fix-shortcut") if args.len() == 1 => {
+            match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::FixShortcut) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
+        Some("--show-paste-status") if args.len() == 1 => {
+            match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::PasteStatus) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
+        Some("--privacy-blur") if args.len() == 1 => {
+            match popup::run_popup_mode(false, &instance_key, popup::PopupLaunchMode::PrivacyBlur) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        #[cfg(windows)]
+        Some("--popup-smoke") if args.len() == 1 => {
+            attach_parent_console_for_cli();
+            match popup::run_popup(true, &instance_key) {
+                Ok((acrylic, count)) => {
+                    print_out_safe(&format!(
+                        "clipvaz-ui popup ok acrylic={acrylic} count={count}"
+                    ));
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => {
+                    print_err_safe(&format!("clipvaz-ui: popup failed: {msg}"));
+                    ExitCode::from(1)
+                }
+            }
+        }
         #[cfg(windows)]
         None => match popup::run_popup(false, &instance_key) {
             Ok(_) => ExitCode::SUCCESS,
@@ -197,7 +292,8 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
         Some(other) => {
-            eprintln!("clipvaz-ui: invalid arguments near '{other}'");
+            attach_parent_console_for_cli();
+            print_err_safe(&format!("clipvaz-ui: invalid arguments near '{other}'"));
             ExitCode::from(1)
         }
     }
@@ -207,6 +303,7 @@ fn run_connected(
     instance_key: &str,
     action: impl FnOnce(&mut ipc_client::DaemonClient) -> Result<(), ipc_client::ClientError>,
 ) -> ExitCode {
+    attach_parent_console_for_cli();
     let mut client = match ipc_client::DaemonClient::connect(instance_key) {
         Ok(c) => c,
         Err(err) => {

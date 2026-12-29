@@ -33,7 +33,6 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL,
-    VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -57,11 +56,9 @@ const CF_DIBV5: u32 = 17;
 const OPEN_CLIPBOARD_RETRIES: usize = 15;
 const OPEN_CLIPBOARD_BACKOFF_MS: u64 = 10;
 const HOTKEY_POPUP_ID: i32 = 1;
-const HOTKEY_ACCUMULATE_ID: i32 = 2;
 const HOTKEY_PLAIN_PASTE_ID: i32 = 3;
 const LISTENER_CLASS_NAME: *const u16 = w!("ClipvazCaptureListenerV1");
 
-static ACCUMULATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PLAIN_PASTE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct ResetFlagOnDrop(&'static AtomicBool);
@@ -78,7 +75,6 @@ struct CallbackContext {
     enabled: Arc<AtomicBool>,
     sender: SyncSender<u32>,
     counters: Arc<CaptureCounters>,
-    state: Option<Arc<DaemonState>>,
 }
 
 thread_local! {
@@ -120,24 +116,6 @@ unsafe extern "system" fn listener_wnd_proc(
         WM_HOTKEY => {
             if wparam == HOTKEY_POPUP_ID as WPARAM {
                 spawn_ui_popup();
-            } else if wparam == HOTKEY_ACCUMULATE_ID as WPARAM {
-                let state_opt = CALLBACK_CTX
-                    .with_borrow(|slot| slot.as_ref().and_then(|ctx| ctx.state.clone()));
-                if let Some(st) = state_opt
-                    && !ACCUMULATE_IN_FLIGHT.swap(true, Ordering::AcqRel)
-                {
-                    let guard = ResetFlagOnDrop(&ACCUMULATE_IN_FLIGHT);
-                    if let Err(err) = thread::Builder::new()
-                        .name("clipvaz-accumulate".to_owned())
-                        .spawn(move || {
-                            let _guard = guard;
-                            run_copy_and_accumulate(&st);
-                        })
-                    {
-                        let code = err.raw_os_error().unwrap_or(0).unsigned_abs();
-                        eprintln!("clipvaz-daemon: accumulate_spawn_failed code={code}");
-                    }
-                }
             } else if wparam == HOTKEY_PLAIN_PASTE_ID as WPARAM
                 && !PLAIN_PASTE_IN_FLIGHT.swap(true, Ordering::AcqRel)
             {
@@ -158,9 +136,9 @@ unsafe extern "system" fn listener_wnd_proc(
         WM_APP_RELOAD_HOTKEY => {
             unsafe {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_POPUP_ID);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_PLAIN_PASTE_ID);
             }
-            let ok = register_preset_hotkey(hwnd, wparam);
-            HOTKEY_CONFLICT.store(!ok, Ordering::Relaxed);
+            apply_hotkey_registration(hwnd, wparam);
             0
         }
         WM_APP_REVERIFY_LISTENER => {
@@ -183,7 +161,6 @@ unsafe extern "system" fn listener_wnd_proc(
             LISTENER_HWND.store(0, Ordering::Relaxed);
             unsafe {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_POPUP_ID);
-                let _ = UnregisterHotKey(hwnd, HOTKEY_ACCUMULATE_ID);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_PLAIN_PASTE_ID);
                 let _ = RemoveClipboardFormatListener(hwnd);
                 DestroyWindow(hwnd);
@@ -225,7 +202,6 @@ impl CaptureService {
 
         let cb_enabled = Arc::clone(&state.capture_enabled);
         let cb_counters = Arc::clone(&counters);
-        let cb_state = Arc::clone(&state);
         let initial_preset_code = hotkey_preset_to_code(&state.get_hotkey_preset());
         let _ = crate::image_codec::prune_expired_drag_exports(15 * 60);
         let listener_thread = thread::Builder::new()
@@ -245,31 +221,12 @@ impl CaptureService {
                     return;
                 }
                 LISTENER_HWND.store(hwnd as isize, Ordering::Relaxed);
-                let ok = register_preset_hotkey(hwnd, initial_preset_code);
-                HOTKEY_CONFLICT.store(!ok, Ordering::Relaxed);
-                if !ok {
-                    eprintln!("clipvaz-daemon: global hotkey unavailable (conflict)");
-                }
-                // Safe non-conflicting Copy & Accumulate (`Ctrl+Alt+C`) and Direct Plain Paste (`Ctrl+Shift+V`).
-                unsafe {
-                    let _ = RegisterHotKey(
-                        hwnd,
-                        HOTKEY_ACCUMULATE_ID,
-                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                        b'C' as u32,
-                    );
-                    let _ = RegisterHotKey(
-                        hwnd,
-                        HOTKEY_PLAIN_PASTE_ID,
-                        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                        b'V' as u32,
-                    );
-                }
+                apply_hotkey_registration(hwnd, initial_preset_code);
+                // Copy & Accumulate (`Ctrl+Alt+C`) is deferred post-launch per docs/BRIEF.md FR-08.
                 CALLBACK_CTX.set(Some(CallbackContext {
                     enabled: cb_enabled,
                     sender,
                     counters: cb_counters,
-                    state: Some(cb_state),
                 }));
                 let _ = ready_tx.send(Ok(hwnd as usize));
 
@@ -340,35 +297,118 @@ impl Drop for CaptureService {
     }
 }
 
-const WM_APP_WAKE_UI: u32 = WM_APP + 1;
+use clipvaz_protocol::{WM_APP_TRAY_MENU_OFFSET, WM_APP_WAKE_UI_OFFSET};
+
+const WM_APP_WAKE_UI: u32 = WM_APP + WM_APP_WAKE_UI_OFFSET;
 const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 2;
 const WM_APP_REVERIFY_LISTENER: u32 = WM_APP + 3;
+const WM_APP_TRAY_MENU: u32 = WM_APP + WM_APP_TRAY_MENU_OFFSET;
+
+static INSTANCE_KEY_SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_instance_key(key: &str) {
+    let _ = INSTANCE_KEY_SLOT.set(key.to_owned());
+}
+
+fn current_instance_key() -> &'static str {
+    INSTANCE_KEY_SLOT.get().map(String::as_str).unwrap_or("v1")
+}
 
 static LISTENER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static HOTKEY_CONFLICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOTKEY_POPUP_CONFLICT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOTKEY_PLAIN_PASTE_CONFLICT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOTKEY_LAST_PRESET_CODE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HotkeyPlan {
+    popup_mods: u32,
+    popup_label: &'static str,
+    register_plain_paste: bool,
+    plain_paste_collides_with_popup: bool,
+}
 
 fn hotkey_preset_to_code(preset: &str) -> usize {
     match preset {
+        "ctrl_shift_v" => 0,
         "alt_v" => 1,
         "ctrl_alt_v" => 2,
         "win_shift_v" => 3,
         "win_v" => 4,
-        _ => 0,
+        _ => 1,
     }
 }
 
-fn register_preset_hotkey(hwnd: HWND, code: usize) -> bool {
-    let mods = match code {
-        1 => MOD_ALT | MOD_NOREPEAT,
-        2 => MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-        3 => MOD_WIN | MOD_SHIFT | MOD_NOREPEAT,
-        4 => MOD_WIN | MOD_NOREPEAT,
-        _ => MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-    };
-    unsafe { RegisterHotKey(hwnd, HOTKEY_POPUP_ID, mods, b'V' as u32) != 0 }
+fn resolve_hotkey_plan(code: usize) -> HotkeyPlan {
+    match code {
+        0 => HotkeyPlan {
+            popup_mods: MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            popup_label: "Ctrl+Shift+V",
+            register_plain_paste: false,
+            plain_paste_collides_with_popup: true,
+        },
+        2 => HotkeyPlan {
+            popup_mods: MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            popup_label: "Ctrl+Alt+V",
+            register_plain_paste: true,
+            plain_paste_collides_with_popup: false,
+        },
+        3 => HotkeyPlan {
+            popup_mods: MOD_WIN | MOD_SHIFT | MOD_NOREPEAT,
+            popup_label: "Win+Shift+V",
+            register_plain_paste: true,
+            plain_paste_collides_with_popup: false,
+        },
+        4 => HotkeyPlan {
+            popup_mods: MOD_WIN | MOD_NOREPEAT,
+            popup_label: "Win+V",
+            register_plain_paste: true,
+            plain_paste_collides_with_popup: false,
+        },
+        _ => HotkeyPlan {
+            popup_mods: MOD_ALT | MOD_NOREPEAT,
+            popup_label: "Alt+V",
+            register_plain_paste: true,
+            plain_paste_collides_with_popup: false,
+        },
+    }
 }
 
-/// Live-reloads the daemon's global popup hotkey (`P2-01`).
+fn apply_hotkey_registration(hwnd: HWND, code: usize) {
+    let plan = resolve_hotkey_plan(code);
+    HOTKEY_LAST_PRESET_CODE.store(code, Ordering::Relaxed);
+    let popup_ok =
+        unsafe { RegisterHotKey(hwnd, HOTKEY_POPUP_ID, plan.popup_mods, b'V' as u32) != 0 };
+    HOTKEY_POPUP_CONFLICT.store(!popup_ok, Ordering::Relaxed);
+    if !popup_ok {
+        eprintln!(
+            "clipvaz-daemon: popup hotkey unavailable (conflict={})",
+            plan.popup_label
+        );
+    }
+    let plain_conflict = if plan.register_plain_paste {
+        let plain_ok = unsafe {
+            RegisterHotKey(
+                hwnd,
+                HOTKEY_PLAIN_PASTE_ID,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                b'V' as u32,
+            ) != 0
+        };
+        if !plain_ok {
+            eprintln!("clipvaz-daemon: plain paste hotkey unavailable (conflict=Ctrl+Shift+V)");
+        }
+        !plain_ok
+    } else {
+        plan.plain_paste_collides_with_popup
+    };
+    HOTKEY_PLAIN_PASTE_CONFLICT.store(plain_conflict, Ordering::Relaxed);
+    crate::tray::notify_refresh();
+}
+
+/// Live-reloads the daemon's global popup hotkey (`P2-01` / `FR-08`).
 pub fn reload_global_hotkey(preset: &str) {
     let raw = LISTENER_HWND.load(Ordering::Relaxed);
     if raw != 0 {
@@ -377,9 +417,28 @@ pub fn reload_global_hotkey(preset: &str) {
     }
 }
 
-/// Returns true if the last global hotkey registration conflicted with another app (`NEG-28`).
+/// Returns true if either the popup or Direct Plain Paste hotkey failed registration (`NEG-28`).
 pub fn is_hotkey_conflicted() -> bool {
-    HOTKEY_CONFLICT.load(Ordering::Relaxed)
+    HOTKEY_POPUP_CONFLICT.load(Ordering::Relaxed)
+        || HOTKEY_PLAIN_PASTE_CONFLICT.load(Ordering::Relaxed)
+}
+
+/// Returns the active popup shortcut label (e.g. `"Alt+V"`) for tray notifications.
+pub fn current_popup_hotkey_label() -> &'static str {
+    resolve_hotkey_plan(HOTKEY_LAST_PRESET_CODE.load(Ordering::Relaxed)).popup_label
+}
+
+/// Returns a concise, payload-free description of conflicted shortcut(s) for tray tooltips (`AC-08.4`).
+pub fn hotkey_conflict_summary() -> Option<String> {
+    let popup = HOTKEY_POPUP_CONFLICT.load(Ordering::Relaxed);
+    let plain = HOTKEY_PLAIN_PASTE_CONFLICT.load(Ordering::Relaxed);
+    let label = current_popup_hotkey_label();
+    match (popup, plain) {
+        (true, true) => Some(format!("{label}, Ctrl+Shift+V")),
+        (true, false) => Some(label.to_owned()),
+        (false, true) => Some("Ctrl+Shift+V".to_owned()),
+        (false, false) => None,
+    }
 }
 
 /// Re-registers the clipboard format listener on the listener thread after sleep/wake (`WM_POWERBROADCAST`).
@@ -404,97 +463,99 @@ fn resolve_ui_exe_path(
 }
 
 fn spawn_ui_popup() {
-    // Fast path (< 0.1 ms): wake existing warm-hidden clipvaz-ui window directly.
-    let existing = unsafe { FindWindowW(w!("ClipvazPopupV1"), std::ptr::null()) };
-    if !existing.is_null() {
+    let _ = spawn_ui_for_instance(current_instance_key(), None);
+}
+
+fn find_ui_window(instance_key: &str) -> HWND {
+    let cls = clipvaz_protocol::ui_window_class_for_instance(instance_key);
+    let wide: Vec<u16> = cls.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { FindWindowW(wide.as_ptr(), std::ptr::null()) }
+}
+
+/// Wakes an existing warm-hidden `clipvaz-ui` for `instance_key`, or spawns a fresh hidden child.
+pub(crate) fn spawn_ui_for_instance(instance_key: &str, extra_arg: Option<&str>) -> bool {
+    let existing = find_ui_window(instance_key);
+    if !existing.is_null() && extra_arg.is_none() {
         let _ = unsafe { PostMessageW(existing, WM_APP_WAKE_UI, 0, 0) };
-        return;
+        return true;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ui_exe = resolve_ui_exe_path(&exe, std::env::var_os("CLIPVAZ_UI_EXE").as_deref());
-    if let Err(err) = std::process::Command::new(&ui_exe).spawn() {
-        let os_code = err.raw_os_error().unwrap_or(-1);
-        eprintln!(
-            "clipvaz-daemon: failed to spawn clipvaz-ui (os_error={os_code}): {}",
-            ui_exe.display()
-        );
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            let log_path = std::path::PathBuf::from(dir)
-                .join("Clipvaz")
-                .join("daemon.log");
-            crate::log::append_event(&log_path, "spawn_ui_failed", os_code.unsigned_abs());
+    let mut cmd = std::process::Command::new(&ui_exe);
+    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
+        cmd.arg("--instance").arg(instance_key);
+    }
+    if let Some(arg) = extra_arg {
+        cmd.arg(arg);
+    }
+    match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => true,
+        Err(err) => {
+            let os_code = err.raw_os_error().unwrap_or(-1);
+            eprintln!(
+                "clipvaz-daemon: failed to spawn clipvaz-ui (os_error={os_code}): {}",
+                ui_exe.display()
+            );
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+                let log_path = std::path::PathBuf::from(dir)
+                    .join("Clipvaz")
+                    .join("daemon.log");
+                crate::log::append_event(&log_path, "spawn_ui_failed", os_code.unsigned_abs());
+            }
+            false
         }
     }
 }
 
-fn load_append_separator() -> &'static str {
-    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
-        return "\n";
-    };
-    let p = std::path::PathBuf::from(dir)
-        .join("Clipvaz")
-        .join("append_sep.txt");
-    match std::fs::read_to_string(p).unwrap_or_default().trim() {
-        "space" => " ",
-        "comma" => ", ",
-        _ => "\n",
-    }
+/// Result of dispatching a tray context menu open request to `clipvaz-ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayMenuLaunch {
+    WarmWoken,
+    ColdSpawned,
+    Failed,
 }
 
-/// Simulates `Ctrl+C` in the active window, waits up to 210ms for a new clipboard sequence,
-/// and appends the copied text to the top non-sensitive text clip using the configured separator.
-fn run_copy_and_accumulate(state: &DaemonState) {
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
-    let key = |vk: u16, flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    // Release Alt from `Ctrl+Alt+C` chord before sending virtual `Ctrl+C`.
-    let chord = [
-        key(VK_MENU, KEYEVENTF_KEYUP),
-        key(VK_CONTROL, 0),
-        key(b'C' as u16, 0),
-        key(b'C' as u16, KEYEVENTF_KEYUP),
-        key(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    unsafe {
-        SendInput(
-            chord.len() as u32,
-            chord.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-    }
-
-    let mut changed = false;
-    for _ in 0..14 {
-        thread::sleep(Duration::from_millis(15));
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            changed = true;
-            break;
+/// Opens the Fluent 2 tray context menu at screen coordinates `(x, y)` via warm wake or cold spawn.
+pub(crate) fn spawn_ui_tray_menu(instance_key: &str, x: i32, y: i32) -> TrayMenuLaunch {
+    let existing = find_ui_window(instance_key);
+    if !existing.is_null() {
+        let ok = unsafe { PostMessageW(existing, WM_APP_TRAY_MENU, x as WPARAM, y as LPARAM) != 0 };
+        if ok {
+            return TrayMenuLaunch::WarmWoken;
         }
     }
-    if !changed {
-        return;
-    }
-
-    // Read newly copied text from clipboard.
-    let copied = read_clipboard_text_simple();
-    let Some(addition) = copied.filter(|t| !t.trim().is_empty()) else {
-        return;
+    let Ok(exe) = std::env::current_exe() else {
+        return TrayMenuLaunch::Failed;
     };
-    let sep = load_append_separator();
-    if let Some(combined) = state.append_to_top_text_clip(&addition, sep) {
-        publish_excluded_unicode_text(&combined);
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ui_exe = resolve_ui_exe_path(&exe, std::env::var_os("CLIPVAZ_UI_EXE").as_deref());
+    let mut cmd = std::process::Command::new(&ui_exe);
+    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
+        cmd.arg("--instance").arg(instance_key);
+    }
+    cmd.arg("--tray-menu").arg(x.to_string()).arg(y.to_string());
+    if cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+    {
+        TrayMenuLaunch::ColdSpawned
+    } else {
+        TrayMenuLaunch::Failed
     }
 }
 
@@ -1374,7 +1435,6 @@ mod tests {
             enabled,
             sender,
             counters: Arc::clone(&counters),
-            state: None,
         }));
 
         let mut max_ns = 0u128;
@@ -1422,6 +1482,30 @@ mod tests {
         assert_eq!(
             resolve_ui_exe_path(&daemon, Some(daemon.as_os_str())),
             daemon
+        );
+    }
+
+    #[test]
+    fn default_hotkey_plan_avoids_plain_paste_collision_and_flags_explicit_conflict() {
+        assert_eq!(hotkey_preset_to_code("alt_v"), 1);
+        assert_eq!(hotkey_preset_to_code("unknown_value"), 1);
+        let default_plan = resolve_hotkey_plan(hotkey_preset_to_code("alt_v"));
+        assert_eq!(default_plan.popup_label, "Alt+V");
+        assert!(default_plan.register_plain_paste);
+        assert!(!default_plan.plain_paste_collides_with_popup);
+
+        let conflict_plan = resolve_hotkey_plan(hotkey_preset_to_code("ctrl_shift_v"));
+        assert_eq!(conflict_plan.popup_label, "Ctrl+Shift+V");
+        assert!(!conflict_plan.register_plain_paste);
+        assert!(conflict_plan.plain_paste_collides_with_popup);
+
+        assert_eq!(
+            clipvaz_protocol::ui_window_class_for_instance("v1"),
+            "ClipvazPopupV1"
+        );
+        assert_eq!(
+            clipvaz_protocol::ui_window_class_for_instance("e2e_42"),
+            "ClipvazPopupV1_e2e_42"
         );
     }
 }

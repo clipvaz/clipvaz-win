@@ -834,6 +834,12 @@ impl DaemonClient {
         })
     }
 
+    /// Requests graceful daemon shutdown via the trusted local pipe (`system-tray`).
+    pub fn quit_daemon(&mut self) -> Result<u64, ClientError> {
+        let sequence = self.next_seq()?;
+        self.send_mutation_rev(Request::QuitDaemon { sequence })
+    }
+
     /// Enables or disables current-user Windows auto-start (`P2-01`).
     pub fn set_autostart(&mut self, enabled: bool) -> Result<u64, ClientError> {
         let sequence = self.next_seq()?;
@@ -2179,6 +2185,61 @@ pub struct ImageResizedInfo {
     pub format: String,
 }
 
+/// Zero main-thread blocking on cold boot: spawn daemon immediately and poll via UI timer.
+pub const AUTO_START_FAST_DELAYS_MS: &[u64] = &[];
+pub const AUTO_RECONNECT_INTERVAL_MS: u32 = 100;
+pub const AUTO_RECONNECT_MAX_TICKS: u8 = 35;
+
+pub(crate) fn is_missing_pipe_error(err: &ClientError) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    matches!(
+        err,
+        ClientError::Io(io_err) if io_err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+    )
+}
+
+pub(crate) fn connect_with_retry_fn<T, E>(
+    delays_ms: &[u64],
+    mut connect: impl FnMut() -> Result<T, E>,
+    should_retry: impl Fn(&E) -> bool,
+    mut spawn_once: impl FnMut() -> bool,
+    mut sleep_ms: impl FnMut(u64),
+) -> (Option<T>, bool) {
+    match connect() {
+        Ok(client) => return (Some(client), false),
+        Err(err) if !should_retry(&err) => return (None, false),
+        Err(_) => {}
+    }
+    let spawned = spawn_once();
+    if !spawned {
+        return (None, false);
+    }
+    for &delay in delays_ms {
+        sleep_ms(delay);
+        match connect() {
+            Ok(client) => return (Some(client), true),
+            Err(err) if !should_retry(&err) => return (None, true),
+            Err(_) => {}
+        }
+    }
+    (None, true)
+}
+
+/// Connects to `clipvaz-daemon`, spawning a hidden sibling daemon once if the pipe is absent
+/// and polling briefly (`AUTO_START_FAST_DELAYS_MS`) for cold-boot readiness.
+pub fn connect_with_auto_start(
+    instance_key: &str,
+    allow_spawn: bool,
+) -> (Option<DaemonClient>, bool) {
+    connect_with_retry_fn(
+        AUTO_START_FAST_DELAYS_MS,
+        || DaemonClient::connect(instance_key),
+        is_missing_pipe_error,
+        || allow_spawn && try_auto_start_daemon(instance_key),
+        |ms| thread::sleep(Duration::from_millis(ms)),
+    )
+}
+
 /// Safe best-effort spawn of sibling `clipvaz-daemon.exe` when the pipe is absent.
 /// Protected by the daemon's Win32 Named Mutex single-instance guard (never spawns duplicates).
 pub fn try_auto_start_daemon(instance_key: &str) -> bool {
@@ -2195,7 +2256,7 @@ pub fn try_auto_start_daemon(instance_key: &str) -> bool {
         return false;
     }
     let mut cmd = std::process::Command::new(daemon_exe);
-    if !instance_key.is_empty() && instance_key != "default" {
+    if !instance_key.is_empty() && instance_key != "v1" && instance_key != "default" {
         cmd.arg("--instance").arg(instance_key);
     }
     cmd.stdin(std::process::Stdio::null())
@@ -2491,5 +2552,85 @@ mod tests {
             _ => None,
         });
         assert!(matches!(mismatch, Err(ClientError::UnexpectedReply)));
+    }
+
+    #[test]
+    fn connect_with_retry_handles_fast_path_cold_boot_and_fatal_error() {
+        const TEST_DELAYS: &[u64] = &[25, 40, 60, 100, 125];
+        let mut spawned = 0;
+        let mut slept = Vec::new();
+        let (ok, did_spawn) = connect_with_retry_fn(
+            TEST_DELAYS,
+            || Ok::<_, i32>(42),
+            |e| *e == 2,
+            || {
+                spawned += 1;
+                true
+            },
+            |ms| slept.push(ms),
+        );
+        assert_eq!(ok, Some(42));
+        assert!(!did_spawn);
+        assert_eq!(spawned, 0);
+        assert!(slept.is_empty());
+
+        let mut attempts = 0;
+        let mut spawned = 0;
+        let mut slept = Vec::new();
+        let (ok, did_spawn) = connect_with_retry_fn(
+            TEST_DELAYS,
+            || {
+                attempts += 1;
+                if attempts < 4 { Err(2) } else { Ok(7) }
+            },
+            |e| *e == 2,
+            || {
+                spawned += 1;
+                true
+            },
+            |ms| slept.push(ms),
+        );
+        assert_eq!(ok, Some(7));
+        assert!(did_spawn);
+        assert_eq!(spawned, 1);
+        assert_eq!(slept, vec![25, 40, 60]);
+
+        let mut spawned = 0;
+        let (err, did_spawn) = connect_with_retry_fn(
+            TEST_DELAYS,
+            || Err::<i32, _>(99),
+            |e| *e == 2,
+            || {
+                spawned += 1;
+                true
+            },
+            |_| {},
+        );
+        assert_eq!(err, None);
+        assert!(!did_spawn);
+        assert_eq!(spawned, 0);
+
+        let mut slept = Vec::new();
+        let (none, did_spawn) = connect_with_retry_fn(
+            TEST_DELAYS,
+            || Err::<i32, _>(2),
+            |e| *e == 2,
+            || true,
+            |ms| slept.push(ms),
+        );
+        assert_eq!(none, None);
+        assert!(did_spawn);
+        assert_eq!(slept, TEST_DELAYS);
+    }
+
+    #[test]
+    fn is_missing_pipe_error_matches_only_error_file_not_found() {
+        assert!(is_missing_pipe_error(&ClientError::Io(
+            io::Error::from_raw_os_error(2)
+        )));
+        assert!(!is_missing_pipe_error(&ClientError::Io(
+            io::Error::from_raw_os_error(5)
+        )));
+        assert!(!is_missing_pipe_error(&ClientError::ProtocolMismatch));
     }
 }

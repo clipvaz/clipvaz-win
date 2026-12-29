@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! `clipvaz-daemon` composition root.
 //! Owns capture, application use cases, single-instance lifecycle, IPC, and persistence.
 //! Must stay alive if `clipvaz-ui` exits or crashes.
@@ -67,6 +68,8 @@ mod subprocess;
 #[cfg(windows)]
 mod translate;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod win_clipboard;
 #[cfg(windows)]
 mod workspace_store;
@@ -83,6 +86,7 @@ enum Command {
     Run {
         db_path: Option<PathBuf>,
         instance_key: String,
+        no_tray: bool,
     },
     Check,
     Stop {
@@ -97,11 +101,13 @@ fn parse_command(args: impl IntoIterator<Item = String>) -> Command {
     let mut instance_key = DEFAULT_INSTANCE.to_owned();
     let mut mode_check = false;
     let mut mode_stop = false;
+    let mut no_tray = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--check" => mode_check = true,
             "--stop" => mode_stop = true,
+            "--no-tray" => no_tray = true,
             "--db" => {
                 let Some(path) = iter.next() else {
                     return Command::Invalid("missing path after --db".to_owned());
@@ -129,6 +135,7 @@ fn parse_command(args: impl IntoIterator<Item = String>) -> Command {
         Command::Run {
             db_path,
             instance_key,
+            no_tray,
         }
     }
 }
@@ -150,35 +157,70 @@ fn default_db_path() -> Result<PathBuf, String> {
         .join("history.db"))
 }
 
+fn attach_parent_console_for_cli() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+            fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const INVALID_HANDLE: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+        let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if out.is_null() || out == INVALID_HANDLE {
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+fn print_out_safe(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn print_err_safe(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 fn main() -> ExitCode {
     let cmd = parse_command(std::env::args().skip(1));
     match cmd {
         Command::Invalid(msg) => {
-            eprintln!("clipvaz-daemon: {msg}");
+            attach_parent_console_for_cli();
+            print_err_safe(&format!("clipvaz-daemon: {msg}"));
             ExitCode::from(1)
         }
         Command::Check => {
+            attach_parent_console_for_cli();
             let revision = Revision::default();
             let capture = CaptureState::default();
-            println!(
+            print_out_safe(&format!(
                 "clipvaz-daemon ok protocol=v{PROTOCOL_VERSION} revision={} capture={capture:?}",
                 revision.0
-            );
+            ));
             ExitCode::SUCCESS
         }
         #[cfg(windows)]
-        Command::Stop { instance_key } => match instance::InstanceGuard::signal_stop(&instance_key)
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("clipvaz-daemon: stop failed: {err:?}");
-                ExitCode::from(1)
+        Command::Stop { instance_key } => {
+            attach_parent_console_for_cli();
+            match instance::InstanceGuard::signal_stop(&instance_key) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    print_err_safe(&format!("clipvaz-daemon: stop failed: {err:?}"));
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
         #[cfg(windows)]
         Command::Run {
             db_path,
             instance_key,
+            no_tray,
         } => {
             let Ok(pipe_name) = pipe_name_for_session(&instance_key) else {
                 eprintln!("clipvaz-daemon: invalid pipe name");
@@ -215,6 +257,8 @@ fn main() -> ExitCode {
                         );
                     }
                     let state = std::sync::Arc::new(ipc::DaemonState::new(store));
+                    state.set_stop_event(guard.stop_event());
+                    capture::set_instance_key(&instance_key);
                     let capture_svc =
                         match capture::CaptureService::start(std::sync::Arc::clone(&state)) {
                             Ok(svc) => svc,
@@ -225,6 +269,20 @@ fn main() -> ExitCode {
                                 return ExitCode::from(1);
                             }
                         };
+                    let tray_svc = if no_tray {
+                        None
+                    } else {
+                        match tray::TrayService::start(
+                            std::sync::Arc::clone(&state),
+                            instance_key.clone(),
+                        ) {
+                            Ok(svc) => Some(svc),
+                            Err(err) => {
+                                eprintln!("clipvaz-daemon: tray unavailable: win32 error {err}");
+                                None
+                            }
+                        }
+                    };
                     let initial_capture = if state
                         .capture_enabled
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -234,11 +292,13 @@ fn main() -> ExitCode {
                         "Disabled"
                     };
                     eprintln!(
-                        "clipvaz-daemon started protocol=v{PROTOCOL_VERSION} instance={} capture={initial_capture}",
-                        state.instance_id
+                        "clipvaz-daemon started protocol=v{PROTOCOL_VERSION} instance={} capture={initial_capture} tray={}",
+                        state.instance_id,
+                        tray_svc.is_some()
                     );
                     let result = ipc::serve(&pipe_name, guard.stop_event(), &state);
                     let summary = capture_svc.counters.snapshot_summary();
+                    drop(tray_svc);
                     capture_svc.stop();
                     match result {
                         Ok(()) => {
@@ -284,11 +344,13 @@ mod tests {
                 "--db".to_owned(),
                 "test.db".to_owned(),
                 "--instance".to_owned(),
-                "e2e_1".to_owned()
+                "e2e_1".to_owned(),
+                "--no-tray".to_owned(),
             ]),
             Command::Run {
                 db_path: Some(_),
-                ref instance_key
+                ref instance_key,
+                no_tray: true,
             } if instance_key == "e2e_1"
         ));
         assert!(matches!(

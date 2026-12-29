@@ -158,9 +158,15 @@ fn spawn_detached_payload(flag: &str, prefix: &str, title: &str, body: &str) -> 
             return Err(e.to_string());
         }
     }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Err(e) = std::process::Command::new(exe)
         .arg(flag)
         .arg(&tmp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
         let _ = std::fs::remove_file(&tmp_path);

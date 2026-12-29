@@ -109,7 +109,7 @@ impl MenuItem {
     }
 
     fn is_selectable(&self) -> bool {
-        !matches!(self, Self::Separator)
+        !matches!(self, Self::Separator | Self::Action { id: 0, .. })
     }
 }
 

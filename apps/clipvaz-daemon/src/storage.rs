@@ -1724,7 +1724,30 @@ impl Store {
         Ok(())
     }
 
-    /// Reads persisted global hotkey preset (`P2-01`, defaults to `"ctrl_shift_v"`).
+    /// Returns true once the one-time system tray intro notification has been shown.
+    pub fn get_tray_intro_shown(&self) -> Result<bool, StorageError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'tray_intro_shown'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref() == Some("1"))
+    }
+
+    /// Persists that the one-time system tray intro notification has been shown.
+    pub fn set_tray_intro_shown(&mut self) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO app_state(key, value) VALUES('tray_intro_shown', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Reads persisted global hotkey preset (`FR-08`, defaults to `"alt_v"` to avoid colliding with `Ctrl+Shift+V` plain paste).
     pub fn get_hotkey_preset(&self) -> Result<String, StorageError> {
         let val: Option<String> = self
             .conn
@@ -1735,11 +1758,11 @@ impl Store {
             )
             .optional()?;
         Ok(match val.as_deref() {
-            Some("alt_v") => "alt_v",
+            Some("ctrl_shift_v") => "ctrl_shift_v",
             Some("ctrl_alt_v") => "ctrl_alt_v",
             Some("win_shift_v") => "win_shift_v",
             Some("win_v") => "win_v",
-            _ => "ctrl_shift_v",
+            _ => "alt_v",
         }
         .to_owned())
     }

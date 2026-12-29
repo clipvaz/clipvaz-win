@@ -124,6 +124,7 @@ pub(crate) const OP_TAG_LAN_COMMIT_ITEM: u16 = 67;
 pub(crate) const OP_TAG_LAN_COMMIT_ALL: u16 = 68;
 pub(crate) const OP_TAG_LAN_DISCARD_ITEM: u16 = 69;
 pub(crate) const OP_TAG_REMOVE_FFMPEG_ADDON: u16 = 70;
+const OP_TAG_QUIT_DAEMON: u16 = 71;
 const MAX_PASTE_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -163,6 +164,7 @@ pub struct DaemonState {
     pub(crate) store: std::sync::Arc<Mutex<Store>>,
     nonce_seq: AtomicU64,
     pub(crate) op_seq: AtomicU64,
+    stop_event_raw: std::sync::atomic::AtomicUsize,
 }
 
 impl DaemonState {
@@ -198,6 +200,43 @@ impl DaemonState {
             store: std::sync::Arc::new(Mutex::new(store)),
             nonce_seq: AtomicU64::new(seed.rotate_left(17) | 1),
             op_seq: AtomicU64::new(1),
+            stop_event_raw: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Registers the borrowed `InstanceGuard` stop event so tray Quit and IPC `QuitDaemon`
+    /// trigger the exact same graceful shutdown path as `--stop`.
+    pub fn set_stop_event(&self, stop_event: HANDLE) {
+        self.stop_event_raw
+            .store(stop_event as usize, Ordering::Release);
+    }
+
+    /// Returns true if a shutdown stop event handle is registered.
+    pub fn has_stop_event(&self) -> bool {
+        self.stop_event_raw.load(Ordering::Acquire) != 0
+    }
+
+    /// Signals orderly daemon shutdown if a stop event is registered.
+    pub fn request_shutdown(&self) -> bool {
+        let raw = self.stop_event_raw.load(Ordering::Acquire);
+        if raw == 0 {
+            return false;
+        }
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(raw as HANDLE) != 0 }
+    }
+
+    /// Updates `active_paste` and refreshes the tray icon only when `Unknown` status flips.
+    pub(crate) fn record_paste_status(&self, status: PasteStatus) {
+        let mut flipped_unknown = false;
+        if let Ok(mut guard) = self.active_paste.lock() {
+            let prev_unknown =
+                guard.is_some_and(|p| p.insertion == clipvaz_protocol::InsertionState::Unknown);
+            let next_unknown = status.insertion == clipvaz_protocol::InsertionState::Unknown;
+            flipped_unknown = prev_unknown != next_unknown;
+            *guard = Some(status);
+        }
+        if flipped_unknown {
+            crate::tray::notify_refresh();
         }
     }
 
@@ -211,7 +250,7 @@ impl DaemonState {
         self.ignore_next_copy.load(Ordering::Acquire)
     }
 
-    fn current_paused_until(&self, now_ms: i64) -> Option<i64> {
+    pub(crate) fn current_paused_until(&self, now_ms: i64) -> Option<i64> {
         let until = self.paused_until_ms.load(Ordering::Acquire);
         if until <= 0 {
             return None;
@@ -239,38 +278,6 @@ impl DaemonState {
         input: CaptureInput<'_>,
     ) -> Option<crate::storage::CaptureOutcome> {
         self.commit_capture_with_extras(input, None, &[])
-    }
-
-    /// Appends `addition` to the most recent non-sensitive text clip using `sep`
-    /// (`Copy & Accumulate`, `Ctrl+Alt+C`). Rejects empty/whitespace additions and oversized merges.
-    pub fn append_to_top_text_clip(&self, addition: &str, sep: &str) -> Option<String> {
-        let add_clean = addition.trim();
-        if add_clean.is_empty() {
-            return None;
-        }
-        let Ok(mut store) = self.store.lock() else {
-            return None;
-        };
-        let (clips, _) = store.list_recent_paged(1, 0).ok()?;
-        let top = clips.into_iter().next()?;
-        if top.is_sensitive || top.kind != clipvaz_core::ClipKind::Text {
-            return None;
-        }
-        let (existing, is_sens) = store.get_clip_body(top.id).ok()??;
-        if is_sens {
-            return None;
-        }
-        let combined = if existing.is_empty() {
-            add_clean.to_owned()
-        } else {
-            format!("{existing}{sep}{add_clean}")
-        };
-        if combined.len() > 1_048_576 {
-            return None;
-        }
-        store.update_clip_body(top.id, &combined).ok()?;
-        let _ = self.advance_revision();
-        Some(combined)
     }
 
     /// Commits a capture bundle with optional `HTML Format` and companion format blobs (`RTF`, `SVG`).
@@ -425,7 +432,15 @@ impl DaemonState {
             .lock()
             .ok()
             .and_then(|s| s.get_hotkey_preset().ok())
-            .unwrap_or_else(|| "ctrl_shift_v".to_owned())
+            .unwrap_or_else(|| "alt_v".to_owned())
+    }
+
+    pub fn get_locale(&self) -> String {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|s| s.get_locale().ok())
+            .unwrap_or_else(|| "en".to_owned())
     }
 
     pub fn get_translation_settings(
@@ -526,6 +541,7 @@ impl Drop for ActiveSlotGuard<'_> {
 
 /// Serves up to `MAX_PIPE_INSTANCES` concurrent local clients until `stop_event` is signaled.
 pub fn serve(pipe_name: &str, stop_event: HANDLE, state: &DaemonState) -> Result<(), IpcError> {
+    state.set_stop_event(stop_event);
     let first_pipe = create_restricted_pipe(pipe_name, true)?;
     let accept_event = EventGuard(create_manual_event()?);
     let active_clients = std::sync::atomic::AtomicUsize::new(0);
@@ -628,6 +644,12 @@ fn handle_connection(pipe: HANDLE, io_event: HANDLE, stop_event: HANDLE, state: 
             }
         };
         if write_frame(&mut stream, &reply).is_err() {
+            return;
+        }
+        if matches!(req.request, Request::QuitDaemon { .. })
+            && matches!(reply.reply, Reply::MutationOk { .. })
+        {
+            state.request_shutdown();
             return;
         }
     }
@@ -863,6 +885,7 @@ fn process_request(
                                 .map_err(|e| map_storage_error(&e))
                         })?;
                     state.capture_enabled.store(*enabled, Ordering::Release);
+                    crate::tray::notify_refresh();
                     Ok(op_id)
                 },
             ))
@@ -981,9 +1004,7 @@ fn process_request(
                         ram.remove(*clip_id);
                         let _ = state.advance_revision();
                     }
-                    if let Ok(mut guard) = state.active_paste.lock() {
-                        *guard = Some(status);
-                    }
+                    state.record_paste_status(status);
                     Ok(status)
                 },
             );
@@ -1040,9 +1061,7 @@ fn process_request(
                             &state.self_copies,
                         )
                     };
-                    if let Ok(mut guard) = state.active_paste.lock() {
-                        *guard = Some(status);
-                    }
+                    state.record_paste_status(status);
                     Ok(status)
                 },
             );
@@ -1085,9 +1104,7 @@ fn process_request(
                         *observed_sequence,
                         &state.self_copies,
                     );
-                    if let Ok(mut guard) = state.active_paste.lock() {
-                        *guard = Some(status);
-                    }
+                    state.record_paste_status(status);
                     Ok(status)
                 },
             );
@@ -1139,6 +1156,28 @@ fn process_request(
                         now_ms.saturating_add((*duration_secs).min(86_400) as i64 * 1_000)
                     };
                     state.paused_until_ms.store(until, Ordering::Release);
+                    crate::tray::notify_refresh();
+                    Ok(operation_id)
+                },
+            ))
+        }
+        Request::QuitDaemon { sequence } => {
+            let fp = mutation_fingerprint(OP_TAG_QUIT_DAEMON, 0, 0);
+            finish_mutation(run_admitted(
+                AdmitSpec {
+                    sequence: *sequence,
+                    op_tag: OP_TAG_QUIT_DAEMON,
+                    fingerprint: fp,
+                    advance_rev: false,
+                },
+                tracker,
+                state,
+                |_rev, op_id| op_id,
+                |operation_id| {
+                    if !state.has_stop_event() {
+                        return Err(WireErrorCode::Unavailable);
+                    }
+                    // Signal `stop_event` in `handle_connection` after flushing `MutationOk`.
                     Ok(operation_id)
                 },
             ))
@@ -1655,9 +1694,7 @@ fn process_request(
                             &state.self_copies,
                         )
                     };
-                    if let Ok(mut guard) = state.active_paste.lock() {
-                        *guard = Some(status);
-                    }
+                    state.record_paste_status(status);
                     Ok(status)
                 },
             );
@@ -2511,6 +2548,7 @@ fn process_request(
                 state,
                 |s| {
                     s.set_locale(locale)?;
+                    crate::tray::notify_refresh();
                     Ok(true)
                 },
             ))
@@ -3142,6 +3180,7 @@ fn process_request(
                 |s| {
                     let norm = s.set_hotkey_preset(preset)?;
                     crate::capture::reload_global_hotkey(&norm);
+                    crate::tray::notify_refresh();
                     Ok(true)
                 },
             );
@@ -3164,9 +3203,10 @@ fn process_request(
                         let _ = s.set_hotkey_preset("win_v");
                         crate::capture::reload_global_hotkey("win_v");
                     } else if s.get_hotkey_preset().ok().as_deref() == Some("win_v") {
-                        let _ = s.set_hotkey_preset("ctrl_shift_v");
-                        crate::capture::reload_global_hotkey("ctrl_shift_v");
+                        let _ = s.set_hotkey_preset("alt_v");
+                        crate::capture::reload_global_hotkey("alt_v");
                     }
+                    crate::tray::notify_refresh();
                     Ok(true)
                 },
             );
@@ -3549,9 +3589,7 @@ fn run_clipboard_effect(
                     &state.self_copies,
                 ),
             };
-            if let Ok(mut guard) = state.active_paste.lock() {
-                *guard = Some(status);
-            }
+            state.record_paste_status(status);
             Ok(status)
         },
     )

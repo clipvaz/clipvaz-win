@@ -4,12 +4,12 @@ export const asset = (path: string): string => {
 };
 
 export const RELEASE = {
-  version: 'v0.1.2',
+  version: 'v0.1.3',
   siteUrl: 'https://clipvaz.github.io/clipvaz-win/',
-  msiUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.2/clipvaz-0.1.2-windows-x64.msi',
-  zipUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.2/clipvaz-0.1.2-windows-x64-portable.zip',
-  sumsUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.2/SHA256SUMS.txt',
-  releaseUrl: 'https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.2',
+  msiUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.3/clipvaz-0.1.3-windows-x64.msi',
+  zipUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.3/clipvaz-0.1.3-windows-x64-portable.zip',
+  sumsUrl: 'https://github.com/clipvaz/clipvaz-win/releases/download/v0.1.3/SHA256SUMS.txt',
+  releaseUrl: 'https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.3',
   repoUrl: 'https://github.com/clipvaz/clipvaz-win',
   featuresUrl: 'https://github.com/clipvaz/clipvaz-win/blob/main/FEATURES.md',
   securityUrl: 'https://github.com/clipvaz/clipvaz-win/blob/main/SECURITY.md',
@@ -530,7 +530,7 @@ export const FAQS = [
   },
   {
     q: 'Why does Windows show a warning when I open the installer?',
-    a: 'Version v0.1.2 does not have a paid Microsoft signing certificate yet. The full source code is public under AGPL v3 and built by GitHub Actions with verifiable SHA-256 checksums.',
+    a: 'Version v0.1.3 does not have a paid Microsoft signing certificate yet. The full source code is public under AGPL v3 and built by GitHub Actions with verifiable SHA-256 checksums.',
   },
   {
     q: 'What happens if I decide to uninstall?',

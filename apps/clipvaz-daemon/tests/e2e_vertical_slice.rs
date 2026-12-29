@@ -57,7 +57,8 @@ impl E2eHarness {
         cmd.arg("--db")
             .arg(&self.db_path)
             .arg("--instance")
-            .arg(&self.instance_key);
+            .arg(&self.instance_key)
+            .arg("--no-tray");
         if let Some(dir) = addon_dir {
             cmd.env("CLIPVAZ_ADDON_DIR", dir);
         }
@@ -1853,7 +1854,7 @@ fn e2e_webp_lossless_blob_and_explorer_webp_avif_preview_over_named_pipe() {
     else {
         panic!("expected HotkeySettings");
     };
-    assert_eq!(def_preset, "ctrl_shift_v");
+    assert_eq!(def_preset, "alt_v");
     let seq = client.seq();
     assert!(matches!(
         client
@@ -4912,6 +4913,7 @@ fn e2e_ffmpeg_addon_lifecycle_and_replay_guard_over_named_pipe() {
         .arg(&h.db_path)
         .arg("--instance")
         .arg(&h.instance_key)
+        .arg("--no-tray")
         .env("CLIPVAZ_FFMPEG_ADDON_DIR", &addon_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -4991,4 +4993,37 @@ fn e2e_ffmpeg_addon_lifecycle_and_replay_guard_over_named_pipe() {
 
     drop(client);
     h.stop_daemon();
+}
+
+#[test]
+fn e2e_quit_daemon_exits_gracefully_with_no_tray() {
+    let mut h = E2eHarness::new("quit_daemon");
+    h.start_daemon();
+    let mut client = h.connect();
+
+    assert_eq!(
+        client.send(Request::QuitDaemon { sequence: 0 }).reply,
+        Reply::Error {
+            code: WireErrorCode::Conflict
+        }
+    );
+
+    let seq = client.seq();
+    let reply = client.send(Request::QuitDaemon { sequence: seq }).reply;
+    assert!(matches!(reply, Reply::MutationOk { .. }), "got {reply:?}");
+    drop(client);
+
+    let mut child = h.daemon.take().expect("daemon child running");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll daemon exit") {
+            assert!(status.success(), "daemon must exit 0 on QuitDaemon");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon did not exit gracefully after QuitDaemon"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

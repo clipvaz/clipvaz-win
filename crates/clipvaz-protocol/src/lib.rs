@@ -399,6 +399,10 @@ pub enum Request {
         sequence: u64,
         duration_secs: u64,
     },
+    /// Requests orderly daemon shutdown identical to `--stop` (used by tray Quit).
+    QuitDaemon {
+        sequence: u64,
+    },
     SetIgnoreNextCopy {
         sequence: u64,
         armed: bool,
@@ -1198,8 +1202,15 @@ pub fn validate_frame_len(len: u32) -> Result<usize, WireErrorCode> {
     Ok(body_len)
 }
 
-/// Builds a bounded local pipe name scoped to a caller-supplied instance key.
-pub fn pipe_name_for_session(session_key: &str) -> Result<String, WireErrorCode> {
+/// Shared `WM_APP` message offsets between `clipvaz-daemon` and `clipvaz-ui`.
+pub const WM_APP_WAKE_UI_OFFSET: u32 = 1;
+pub const WM_APP_SHOW_POPUP_OFFSET: u32 = 2;
+pub const WM_APP_OPEN_SETTINGS_OFFSET: u32 = 3;
+pub const WM_APP_TRAY_MENU_OFFSET: u32 = 4;
+pub const WM_APP_SHOW_PASTE_STATUS_OFFSET: u32 = 5;
+
+/// Validates an instance/session key (`1..=64` ASCII `[A-Za-z0-9_-]`).
+pub fn validate_instance_key(session_key: &str) -> Result<&str, WireErrorCode> {
     if session_key.is_empty()
         || session_key.len() > 64
         || !session_key
@@ -1208,10 +1219,31 @@ pub fn pipe_name_for_session(session_key: &str) -> Result<String, WireErrorCode>
     {
         return Err(WireErrorCode::InvalidInput);
     }
-    let mut name = String::with_capacity(PIPE_NAME_PREFIX.len() + session_key.len());
+    Ok(session_key)
+}
+
+/// Builds a bounded local pipe name scoped to a caller-supplied instance key.
+pub fn pipe_name_for_session(session_key: &str) -> Result<String, WireErrorCode> {
+    let key = validate_instance_key(session_key)?;
+    let mut name = String::with_capacity(PIPE_NAME_PREFIX.len() + key.len());
     name.push_str(PIPE_NAME_PREFIX);
-    name.push_str(session_key);
+    name.push_str(key);
     Ok(name)
+}
+
+/// Maps an instance key to its isolated Win32 popup window class name.
+pub fn ui_window_class_for_instance(instance_key: &str) -> String {
+    if instance_key.is_empty() || instance_key == "v1" || instance_key == "default" {
+        "ClipvazPopupV1".to_owned()
+    } else {
+        format!("ClipvazPopupV1_{instance_key}")
+    }
+}
+
+/// Builds a validated per-instance tray menu ack kernel event name.
+pub fn tray_ack_event_name(instance_key: &str) -> Result<String, WireErrorCode> {
+    let key = validate_instance_key(instance_key)?;
+    Ok(format!("Local\\clipvaz-tray-ack-{key}"))
 }
 
 #[cfg(test)]
@@ -1378,5 +1410,39 @@ mod tests {
             image_bytes: vec![0u8; 700 * 1024 + 1],
         };
         assert_eq!(too_large.validate(), Err(WireErrorCode::LimitExceeded));
+    }
+
+    #[test]
+    fn quit_daemon_request_roundtrips_and_validates() {
+        let req = RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            connection_nonce: 42,
+            request_id: 7,
+            request: Request::QuitDaemon { sequence: 9 },
+        };
+        assert_eq!(req.request.validate(), Ok(()));
+        let frame = encode_frame(&req).expect("encode quit daemon");
+        let mut cursor = Cursor::new(&frame);
+        let decoded: RequestEnvelope = read_frame(&mut cursor).expect("decode quit daemon");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn instance_window_and_tray_ack_helpers_validate_and_isolate() {
+        assert_eq!(ui_window_class_for_instance("v1"), "ClipvazPopupV1");
+        assert_eq!(ui_window_class_for_instance("default"), "ClipvazPopupV1");
+        assert_eq!(
+            ui_window_class_for_instance("e2e_42"),
+            "ClipvazPopupV1_e2e_42"
+        );
+        assert_eq!(
+            tray_ack_event_name("v1").as_deref(),
+            Ok("Local\\clipvaz-tray-ack-v1")
+        );
+        assert_eq!(
+            tray_ack_event_name("../bad"),
+            Err(WireErrorCode::InvalidInput)
+        );
+        assert_eq!(tray_ack_event_name(""), Err(WireErrorCode::InvalidInput));
     }
 }

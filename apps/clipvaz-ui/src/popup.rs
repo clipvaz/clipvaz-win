@@ -267,7 +267,6 @@ pub(crate) const MENU_WS_DEL_MOVE: usize = 312;
 const VK_OEM_5: u16 = 0xDC;
 pub(crate) const EN_CHANGE: u16 = 0x0300;
 const EM_SETSEL: u32 = 0x00B1;
-const POPUP_CLASS_NAME: *const u16 = w!("ClipvazPopupV1");
 const PREVIEW_CLASS_NAME: *const u16 = w!("ClipvazPreviewV1");
 const PREVIEW_WIDTH_DIP: i32 = 340;
 pub(crate) const PREVIEW_FOOTER_DIP: i32 = 26;
@@ -308,6 +307,8 @@ const LAN_SHARE_POLL_MS: u32 = 250;
 /// One-shot delayed history refresh timer (120 ms) after clipboard-first sub-view copies.
 pub(crate) const DELAYED_REFRESH_TIMER_ID: usize = 28;
 pub(crate) const DELAYED_REFRESH_MS: u32 = 120;
+/// Non-blocking poll timer (100 ms) active ONLY while a freshly spawned daemon finishes booting.
+const AUTO_RECONNECT_TIMER_ID: usize = 30;
 /// Stage-2 idle exit timer (13 s after trim = 20 s total hidden) that exits `clipvaz-ui`
 /// cleanly so true idle RAM drops to `clipvaz-daemon` alone; hotkey respawns UI on demand.
 const IDLE_EXIT_TIMER_ID: usize = 26;
@@ -380,7 +381,28 @@ pub(crate) struct AddonInstallUiState {
     pub(crate) downloaded_bytes: u64,
     pub(crate) total_bytes: u64,
 }
-const WM_APP_WAKE_UI: u32 = WM_APP + 1;
+const WM_APP_WAKE_UI: u32 = WM_APP + clipvaz_protocol::WM_APP_WAKE_UI_OFFSET;
+const WM_APP_SHOW_POPUP: u32 = WM_APP + clipvaz_protocol::WM_APP_SHOW_POPUP_OFFSET;
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + clipvaz_protocol::WM_APP_OPEN_SETTINGS_OFFSET;
+const WM_APP_TRAY_MENU: u32 = WM_APP + clipvaz_protocol::WM_APP_TRAY_MENU_OFFSET;
+const WM_APP_SHOW_PASTE_STATUS: u32 = WM_APP + clipvaz_protocol::WM_APP_SHOW_PASTE_STATUS_OFFSET;
+
+/// Optional startup view mode when launched from the system tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupLaunchMode {
+    Normal,
+    Settings,
+    FixShortcut,
+    PasteStatus,
+    PrivacyBlur,
+}
+
+fn popup_class_name_for_instance(instance_key: &str) -> Vec<u16> {
+    clipvaz_protocol::ui_window_class_for_instance(instance_key)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PasteAction {
@@ -825,6 +847,7 @@ pub(crate) struct WindowCtx {
     pub(crate) finance_region: clipvaz_core::finance_tools::FinanceRegion,
     pub(crate) fx_cache: clipvaz_core::finance_tools::FxRatesCache,
     pub(crate) fx_fetch_rx: Option<mpsc::Receiver<FxFetchResult>>,
+    pub(crate) auto_reconnect_ticks: u8,
     pub(crate) client: Option<DaemonClient>,
     pub(crate) state: PopupState,
 }
@@ -2517,28 +2540,21 @@ impl WindowCtx {
         true
     }
 
-    pub(crate) fn reconnect_and_refresh(&mut self) {
-        if self.client.is_none() {
-            match DaemonClient::connect(&self.instance_key) {
-                Ok(c) => self.client = Some(c),
-                Err(_) => {
-                    // Safe best-effort respawn (daemon Named Mutex prevents duplicates).
-                    if crate::ipc_client::try_auto_start_daemon(&self.instance_key) {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        self.client = DaemonClient::connect(&self.instance_key).ok();
-                    }
-                }
-            }
-        }
+    pub(crate) fn apply_connected_snapshot(&mut self) -> bool {
         let Some(client) = self.client.as_mut() else {
             self.bg_op = None;
             self.active_translate_job = None;
             self.settings_cache.ocr_installing = false;
             self.state.mark_disconnected();
-            return;
+            return false;
         };
         match client.get_snapshot() {
             Ok(snap) => {
+                self.auto_reconnect_ticks = 0;
+                unsafe { KillTimer(self.hwnd, AUTO_RECONNECT_TIMER_ID) };
+                if self.state.notice.as_deref() == Some("Starting Clipvaz...") {
+                    self.state.notice = None;
+                }
                 self.state.capture = snap.capture;
                 self.state.revision = snap.revision;
                 self.state.paused_until_ms = snap.paused_until_ms;
@@ -2555,6 +2571,8 @@ impl WindowCtx {
                 if self.state.queue.pending().is_some() {
                     self.state.queue.mark_pending_interrupted();
                 }
+                self.refresh_query();
+                true
             }
             Err(_) => {
                 self.client = None;
@@ -2562,10 +2580,32 @@ impl WindowCtx {
                     self.state.queue.mark_pending_interrupted();
                 }
                 self.state.mark_disconnected();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn reconnect_and_refresh(&mut self) {
+        if self.client.is_none() {
+            let (connected, spawned) =
+                crate::ipc_client::connect_with_auto_start(&self.instance_key, !self.smoke_exit);
+            self.client = connected;
+            if self.client.is_none() && spawned && !self.smoke_exit {
+                self.auto_reconnect_ticks = 1;
+                self.state.mark_disconnected();
+                self.state.notice = Some("Starting Clipvaz...".to_owned());
+                unsafe {
+                    SetTimer(
+                        self.hwnd,
+                        AUTO_RECONNECT_TIMER_ID,
+                        crate::ipc_client::AUTO_RECONNECT_INTERVAL_MS,
+                        None,
+                    );
+                }
                 return;
             }
         }
-        self.refresh_query();
+        let _ = self.apply_connected_snapshot();
     }
 
     /// Safely switches active workspace: resets selection/preview to prevent stale cross-context display.
@@ -5321,6 +5361,14 @@ fn save_preview_render_mode_pref(rendered: bool) {
 }
 
 pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), String> {
+    run_popup_mode(smoke_exit, instance_key, PopupLaunchMode::Normal)
+}
+
+pub fn run_popup_mode(
+    smoke_exit: bool,
+    instance_key: &str,
+    launch_mode: PopupLaunchMode,
+) -> Result<(bool, usize), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -5332,10 +5380,18 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
     }
     let class_bg_brush = unsafe { CreateSolidBrush(rgb_to_colorref(palette.bg)) };
 
+    let popup_class_wide = popup_class_name_for_instance(instance_key);
+    let app_icon = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(
+            hinstance,
+            std::ptr::without_provenance(1),
+        )
+    };
     let class = WNDCLASSW {
         hInstance: hinstance,
-        lpszClassName: POPUP_CLASS_NAME,
+        lpszClassName: popup_class_wide.as_ptr(),
         lpfnWndProc: Some(popup_wnd_proc),
+        hIcon: app_icon,
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hbrBackground: class_bg_brush,
         ..Default::default()
@@ -5387,7 +5443,7 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST,
-            POPUP_CLASS_NAME,
+            popup_class_wide.as_ptr(),
             w!("Clipvaz — History"),
             WS_POPUP | WS_THICKFRAME,
             x,
@@ -5810,6 +5866,7 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
         finance_region: load_finance_region(),
         fx_cache: load_fx_cache(),
         fx_fetch_rx: None,
+        auto_reconnect_ticks: 0,
         client: None,
         state: PopupState {
             sort_most_used: initial_sort_most_used,
@@ -5836,10 +5893,32 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             };
             (&*raw_ctx).borrow_mut().sel_bar = Some(bar);
         }
+        if launch_mode == PopupLaunchMode::Settings {
+            (&*raw_ctx)
+                .borrow_mut()
+                .push_route(crate::view_router::Route::Settings);
+        } else if launch_mode == PopupLaunchMode::FixShortcut {
+            let mut c = (&*raw_ctx).borrow_mut();
+            c.push_route(crate::view_router::Route::Settings);
+            c.settings_scroll_px = 0;
+            c.state.notice = Some("Choose a non-conflicting Open Shortcut below.".to_owned());
+        } else if launch_mode == PopupLaunchMode::PrivacyBlur {
+            (&*raw_ctx).borrow_mut().state.privacy_blur = true;
+        } else if launch_mode == PopupLaunchMode::PasteStatus {
+            (&*raw_ctx).borrow_mut().state.notice = Some(
+                "Last paste status unknown — check target app and paste manually if needed (AC-07.8)."
+                    .to_owned(),
+            );
+        }
         // DWM cloak -> ShowWindow -> UpdateWindow -> DwmFlush -> uncloak ensures DWM
         // has composed our dark painted frame BEFORE the window becomes visible (zero white flash).
         set_dwm_cloak(hwnd, true);
-        ShowWindow(hwnd, SW_SHOW);
+        let show_cmd = if launch_mode == PopupLaunchMode::PasteStatus {
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNA
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(hwnd, show_cmd);
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         InvalidateRect(hwnd, null_mut(), 0);
         UpdateWindow(hwnd);
@@ -5850,9 +5929,11 @@ pub fn run_popup(smoke_exit: bool, instance_key: &str) -> Result<(bool, usize), 
             SetTimer(hwnd, PLACEHOLDER_CYCLE_TIMER_ID, PLACEHOLDER_CYCLE_MS, None);
             // Defer real .exe icon resolution by 1 frame so first paint meets NFR-01 <= 100 ms.
             SetTimer(hwnd, LOAD_ICONS_TIMER_ID, 16, None);
-            SetForegroundWindow(hwnd);
-            // Keep focus on the list by default; press Space (or /) to focus search.
-            SetFocus(hwnd);
+            if launch_mode != PopupLaunchMode::PasteStatus {
+                SetForegroundWindow(hwnd);
+                // Keep focus on the list by default; press Space (or /) to focus search.
+                SetFocus(hwnd);
+            }
             let reveal_preview = (&*raw_ctx).borrow_mut().sync_pinned_preview();
             if let Some(phwnd) = reveal_preview {
                 UpdateWindow(phwnd);
@@ -7328,6 +7409,31 @@ unsafe extern "system" fn popup_wnd_proc(
                     let mut ctx = cell.borrow_mut();
                     ctx.state.notice = Some("Failed to copy converted file to clipboard".to_owned());
                     ctx.invalidate();
+                }
+            } else if wparam == AUTO_RECONNECT_TIMER_ID {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    match DaemonClient::connect(&ctx.instance_key) {
+                        Ok(c) => {
+                            ctx.client = Some(c);
+                            if ctx.apply_connected_snapshot() {
+                                ctx.invalidate();
+                            }
+                        }
+                        Err(err) => {
+                            ctx.auto_reconnect_ticks = ctx.auto_reconnect_ticks.saturating_add(1);
+                            let stop = !crate::ipc_client::is_missing_pipe_error(&err)
+                                || ctx.auto_reconnect_ticks
+                                    >= crate::ipc_client::AUTO_RECONNECT_MAX_TICKS;
+                            if stop {
+                                unsafe { KillTimer(hwnd, AUTO_RECONNECT_TIMER_ID) };
+                                ctx.auto_reconnect_ticks = 0;
+                                if ctx.state.notice.as_deref() == Some("Starting Clipvaz...") {
+                                    ctx.state.notice = None;
+                                }
+                                ctx.invalidate();
+                            }
+                        }
+                    }
                 }
             } else if wparam == DELAYED_REFRESH_TIMER_ID {
                 unsafe { KillTimer(hwnd, DELAYED_REFRESH_TIMER_ID) };
@@ -9334,6 +9440,188 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             0
         }
+        WM_APP_SHOW_POPUP => {
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                    SetFocus(hwnd);
+                }
+                return 0;
+            }
+            unsafe { PostMessageW(hwnd, WM_APP_WAKE_UI, 0, 0) };
+            0
+        }
+        WM_APP_OPEN_SETTINGS => {
+            {
+                let mut ctx = cell.borrow_mut();
+                if !matches!(
+                    ctx.view_stack.current(),
+                    crate::view_router::Route::Settings
+                ) {
+                    ctx.push_route(crate::view_router::Route::Settings);
+                }
+                if wparam == 1 {
+                    ctx.settings_scroll_px = 0;
+                    ctx.state.notice =
+                        Some("Choose a non-conflicting Open Shortcut below.".to_owned());
+                }
+                ctx.reconnect_and_refresh();
+            }
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 {
+                    set_dwm_cloak(hwnd, true);
+                    ShowWindow(hwnd, SW_SHOW);
+                    InvalidateRect(hwnd, null_mut(), 0);
+                    UpdateWindow(hwnd);
+                    let _ = DwmFlush();
+                    set_dwm_cloak(hwnd, false);
+                } else {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+            0
+        }
+        WM_APP_SHOW_PASTE_STATUS => {
+            {
+                let mut ctx = cell.borrow_mut();
+                ctx.state.notice = Some(
+                    "Last paste status unknown — check target app and paste manually if needed (AC-07.8)."
+                        .to_owned(),
+                );
+            }
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 {
+                    set_dwm_cloak(hwnd, true);
+                    ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNA);
+                    InvalidateRect(hwnd, null_mut(), 0);
+                    UpdateWindow(hwnd);
+                    let _ = DwmFlush();
+                    set_dwm_cloak(hwnd, false);
+                } else {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                    UpdateWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_APP_TRAY_MENU => {
+            if cell.borrow().in_menu {
+                return 0;
+            }
+            let x = wparam as i32;
+            let y = lparam as i32;
+            let (instance_key, dpi, dark, palette, model) = {
+                let mut ctx = cell.borrow_mut();
+                ctx.in_menu = true;
+                if ctx.client.is_none() {
+                    ctx.client = DaemonClient::connect(&ctx.instance_key).ok();
+                }
+                let blur = ctx.state.privacy_blur;
+                let model = if let Some(ref mut c) = ctx.client {
+                    crate::tray_menu::load_tray_model(c, blur)
+                } else {
+                    crate::tray_menu::TrayMenuModel {
+                        privacy_blur: blur,
+                        ..Default::default()
+                    }
+                };
+                (
+                    ctx.instance_key.clone(),
+                    ctx.dpi,
+                    ctx.dark,
+                    ctx.palette,
+                    model,
+                )
+            };
+            crate::tray_menu::signal_tray_ack(&instance_key);
+            let items = crate::tray_menu::build_tray_menu_items(&model);
+            let chosen = crate::fluent_menu::show_fluent_menu(hwnd, x, y, dpi, dark, palette, items);
+            cell.borrow_mut().in_menu = false;
+            let ensure_client = |cell: &RefCell<WindowCtx>| {
+                let mut ctx = cell.borrow_mut();
+                if ctx.client.is_none() {
+                    ctx.client = DaemonClient::connect(&ctx.instance_key).ok();
+                }
+            };
+            match chosen {
+                crate::tray_menu::TRAY_CMD_OPEN => {
+                    unsafe { PostMessageW(hwnd, WM_APP_SHOW_POPUP, 0, 0) };
+                }
+                crate::tray_menu::TRAY_CMD_SETTINGS => {
+                    unsafe { PostMessageW(hwnd, WM_APP_OPEN_SETTINGS, 0, 0) };
+                }
+                crate::tray_menu::TRAY_CMD_FIX_SHORTCUT => {
+                    unsafe { PostMessageW(hwnd, WM_APP_OPEN_SETTINGS, 1, 0) };
+                }
+                crate::tray_menu::TRAY_CMD_LAST_PASTE => {
+                    unsafe { PostMessageW(hwnd, WM_APP_SHOW_PASTE_STATUS, 0, 0) };
+                }
+                crate::tray_menu::TRAY_CMD_PAUSE_5M => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.pause_capture(5 * 60);
+                    }
+                    cell.borrow_mut().reconnect_and_refresh();
+                }
+                crate::tray_menu::TRAY_CMD_PAUSE_15M => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.pause_capture(15 * 60);
+                    }
+                    cell.borrow_mut().reconnect_and_refresh();
+                }
+                crate::tray_menu::TRAY_CMD_PAUSE_1H => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.pause_capture(60 * 60);
+                    }
+                    cell.borrow_mut().reconnect_and_refresh();
+                }
+                crate::tray_menu::TRAY_CMD_RESUME => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.pause_capture(0);
+                    }
+                    cell.borrow_mut().reconnect_and_refresh();
+                }
+                crate::tray_menu::TRAY_CMD_ENABLE_CAPTURE => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.set_capture(true);
+                    }
+                    cell.borrow_mut().reconnect_and_refresh();
+                }
+                crate::tray_menu::TRAY_CMD_IGNORE_NEXT => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.set_ignore_next_copy(!model.ignore_next_copy);
+                    }
+                }
+                crate::tray_menu::TRAY_CMD_PRIVACY_BLUR => {
+                    let mut ctx = cell.borrow_mut();
+                    ctx.state.privacy_blur = !ctx.state.privacy_blur;
+                    ctx.invalidate();
+                }
+                crate::tray_menu::TRAY_CMD_QUIT => {
+                    ensure_client(cell);
+                    if let Some(ref mut c) = cell.borrow_mut().client {
+                        let _ = c.quit_daemon();
+                    }
+                    let preview_hwnd = cell.borrow().preview_hwnd;
+                    unsafe {
+                        if !preview_hwnd.is_null() {
+                            SetWindowLongPtrW(preview_hwnd, GWLP_USERDATA, 0);
+                            DestroyWindow(preview_hwnd);
+                        }
+                        DestroyWindow(hwnd);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
         WM_APP_WAKE_UI => {
             // Instant warm-wake (< 15 ms) or toggle-hide when Ctrl+Shift+V is pressed again.
             if unsafe { IsWindowVisible(hwnd) } != 0 {
@@ -9976,6 +10264,7 @@ mod timer_tests {
             ("FFMPEG_ADDON_POLL_TIMER_ID", FFMPEG_ADDON_POLL_TIMER_ID),
             ("LAN_SHARE_POLL_TIMER_ID", LAN_SHARE_POLL_TIMER_ID),
             ("DELAYED_REFRESH_TIMER_ID", DELAYED_REFRESH_TIMER_ID),
+            ("AUTO_RECONNECT_TIMER_ID", AUTO_RECONNECT_TIMER_ID),
         ];
         let mut seen = HashSet::new();
         for (name, id) in ids {
