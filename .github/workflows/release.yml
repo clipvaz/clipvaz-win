@@ -55,12 +55,12 @@ jobs:
         shell: pwsh
         run: |
           $tmpDb = Join-Path $env:TEMP ("clipvaz-ci-" + [guid]::NewGuid().ToString("N") + ".db")
-          $proc = Start-Process -FilePath "target\release\clipvaz-daemon.exe" -ArgumentList @("--db", $tmpDb, "--instance", "ci-release-smoke") -PassThru -WindowStyle Hidden
+          $proc = Start-Process -FilePath "target\release\clipvaz-daemon.exe" -ArgumentList @("--no-tray", "--db", $tmpDb, "--instance", "ci-release-smoke") -PassThru -WindowStyle Hidden
           Start-Sleep -Milliseconds 1000
-          & "target\release\clipvaz-daemon.exe" --instance ci-release-smoke --check
-          if ($LASTEXITCODE -ne 0) { throw "daemon --check failed" }
-          & "target\release\clipvaz-daemon.exe" --instance ci-release-smoke --stop
-          if ($LASTEXITCODE -ne 0) { throw "daemon --stop failed" }
+          $chk = Start-Process -FilePath "target\release\clipvaz-daemon.exe" -ArgumentList @("--instance", "ci-release-smoke", "--check") -Wait -PassThru -NoNewWindow
+          if ($chk.ExitCode -ne 0) { throw "daemon --check failed (exit=$($chk.ExitCode))" }
+          $stp = Start-Process -FilePath "target\release\clipvaz-daemon.exe" -ArgumentList @("--instance", "ci-release-smoke", "--stop") -Wait -PassThru -NoNewWindow
+          if ($stp.ExitCode -ne 0) { throw "daemon --stop failed (exit=$($stp.ExitCode))" }
           $proc.WaitForExit(5000) | Out-Null
 
       - name: Package Portable ZIP

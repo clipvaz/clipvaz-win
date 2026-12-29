@@ -1322,6 +1322,230 @@ pub fn lookup_http_status(raw: &str) -> Option<HttpStatusInfo> {
     })
 }
 
+/// Compact daemon-computed semantic hint stored on non-sensitive text rows so list
+/// badges and category filters remain accurate even when `preview` is truncated to 160 chars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticHint {
+    pub badge: &'static str,
+    pub smart_kind: Option<SmartKind>,
+    pub code_lang: Option<CodeLang>,
+    pub is_table: bool,
+    pub is_color: bool,
+    pub is_number_or_finance: bool,
+    pub is_contact: bool,
+    pub is_oversized: bool,
+}
+
+const MAX_SEMANTIC_HINT_BYTES: usize = 40;
+
+fn static_badge_from_hint(
+    raw: &str,
+    has_code_flag: bool,
+) -> Option<(&'static str, Option<CodeLang>)> {
+    let code = |lang: CodeLang| has_code_flag.then_some(lang);
+    let out = match raw {
+        "Batch" => ("Batch", None),
+        "Sensitive" => ("Sensitive", None),
+        "Missing File" => ("Missing File", None),
+        "Cloud-Only" => ("Cloud-Only", None),
+        "Network File" => ("Network File", None),
+        "Encrypted" => ("Encrypted", None),
+        "Oversized" => ("Oversized", None),
+        "Image" => ("Image", None),
+        "Image Data URI" => ("Image Data URI", None),
+        "SVG Vector" => ("SVG Vector", None),
+        "Color" => ("Color", None),
+        "CSS Visual" => ("CSS Visual", None),
+        "JWT" => ("JWT", None),
+        "X.509 PEM" => ("X.509 PEM", None),
+        "Wi-Fi QR" => ("Wi-Fi QR", None),
+        "Contact/Event" => ("Contact/Event", None),
+        "cURL" => ("cURL", None),
+        "URL" => ("URL", None),
+        "TSV Table" => ("TSV Table", None),
+        "CSV Table" => ("CSV Table", None),
+        "Table" => ("Table", None),
+        "CSV" => ("CSV", None),
+        "JSON" => ("JSON", code(CodeLang::Json)),
+        ".env Config" => (".env Config", None),
+        "XML" => ("XML", None),
+        "Cron" => ("Cron", None),
+        "Stack Trace" => ("Stack Trace", None),
+        "Git Diff" => ("Git Diff", None),
+        "Diff" => ("Diff", None),
+        "Subtitle" => ("Subtitle", None),
+        "Aspect Ratio" => ("Aspect Ratio", None),
+        "Timestamp" => ("Timestamp", None),
+        "Finance/Math" => ("Finance/Math", None),
+        "Math" => ("Math", None),
+        "Numbers" => ("Numbers", None),
+        "Phone" => ("Phone", None),
+        "UUID/ULID" => ("UUID/ULID", None),
+        "Email" => ("Email", None),
+        "Base64" => ("Base64", None),
+        "File Path" => ("File Path", None),
+        "Unicode" => ("Unicode", None),
+        "Mermaid" => ("Mermaid", None),
+        "HTML Text" => ("HTML Text", None),
+        "Markdown Text" => ("Markdown Text", None),
+        "Rich Text" => ("Rich Text", None),
+        "Plain Text" => ("Plain Text", None),
+        "TypeScript" => ("TypeScript", Some(CodeLang::TypeScript)),
+        "JavaScript" => ("JavaScript", Some(CodeLang::JavaScript)),
+        "Rust" => ("Rust", Some(CodeLang::Rust)),
+        "Python" => ("Python", Some(CodeLang::Python)),
+        "SQL" => ("SQL", Some(CodeLang::Sql)),
+        "HTML" => ("HTML", Some(CodeLang::Html)),
+        "CSS" => ("CSS", Some(CodeLang::Css)),
+        "Go" => ("Go", Some(CodeLang::Go)),
+        "Shell" => ("Shell", Some(CodeLang::Shell)),
+        "C#" => ("C#", Some(CodeLang::CSharp)),
+        "C++" => ("C++", Some(CodeLang::Cpp)),
+        "Number" => ("Number", None),
+        "Temperature" => ("Temperature", None),
+        "Mass" => ("Mass", None),
+        "Length" => ("Length", None),
+        "Area" => ("Area", None),
+        "Volume" => ("Volume", None),
+        "2D Size" => ("2D Size", None),
+        "3D Size" => ("3D Size", None),
+        "CSS / Print" => ("CSS / Print", None),
+        "Storage" => ("Storage", None),
+        "Bandwidth" => ("Bandwidth", None),
+        "Duration" => ("Duration", None),
+        "Frame Rate" => ("Frame Rate", None),
+        "Speed" => ("Speed", None),
+        "Angle" => ("Angle", None),
+        "Energy" => ("Energy", None),
+        "Power" => ("Power", None),
+        "Pressure" => ("Pressure", None),
+        "GPS" => ("GPS", None),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Encodes a zero-payload `<flags>|<badge>` semantic hint from the full clip body.
+/// Returns `None` for sensitive items, non-text kinds, or empty text.
+pub fn encode_semantic_hint(
+    text: &str,
+    kind: crate::ClipKind,
+    is_sensitive: bool,
+) -> Option<String> {
+    if is_sensitive
+        || !matches!(
+            kind,
+            crate::ClipKind::Text | crate::ClipKind::RichText | crate::ClipKind::Table
+        )
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    let container = match kind {
+        crate::ClipKind::RichText => RawContainer::RichHtml,
+        _ => RawContainer::Text,
+    };
+    let analysis = analyze_clip(&ClassifyInput {
+        container: Some(container),
+        text,
+        byte_len: text.len() as u64,
+        is_sensitive: false,
+        ..Default::default()
+    });
+    if analysis.clip_type.semantic == SemanticType::Special(SpecialState::SensitiveSecret) {
+        return None;
+    }
+    let badge = if kind == crate::ClipKind::Table {
+        "Table"
+    } else {
+        crate::rich_preview::badge_from_analysis(text, &analysis)
+    };
+    let is_oversized =
+        analysis.clip_type.semantic == SemanticType::Special(SpecialState::Oversized);
+    let mut flags = String::with_capacity(7);
+    if analysis.code_lang.is_some() {
+        flags.push('c');
+    }
+    if analysis.is_color {
+        flags.push('k');
+    }
+    if analysis.is_number_or_finance {
+        flags.push('n');
+    }
+    if is_oversized {
+        flags.push('o');
+    }
+    if analysis.is_contact {
+        flags.push('p');
+    }
+    if analysis.is_table || kind == crate::ClipKind::Table {
+        flags.push('t');
+    }
+    if analysis.smart_kind == Some(SmartKind::Url) {
+        flags.push('u');
+    }
+    let encoded = format!("{flags}|{badge}");
+    if encoded.len() > MAX_SEMANTIC_HINT_BYTES {
+        return None;
+    }
+    static_badge_from_hint(badge, analysis.code_lang.is_some())?;
+    Some(encoded)
+}
+
+/// Strictly decodes an allowlisted `<flags>|<badge>` hint. Rejects unknown/oversized values.
+pub fn decode_semantic_hint(raw: &str) -> Option<SemanticHint> {
+    if raw.is_empty() || raw.len() > MAX_SEMANTIC_HINT_BYTES {
+        return None;
+    }
+    let (flags, badge_raw) = raw.split_once('|')?;
+    let mut has_code = false;
+    let mut is_color = false;
+    let mut is_number_or_finance = false;
+    let mut is_oversized = false;
+    let mut is_contact = false;
+    let mut is_table = false;
+    let mut is_url = false;
+    for b in flags.bytes() {
+        match b {
+            b'c' => has_code = true,
+            b'k' => is_color = true,
+            b'n' => is_number_or_finance = true,
+            b'o' => is_oversized = true,
+            b'p' => is_contact = true,
+            b't' => is_table = true,
+            b'u' => is_url = true,
+            _ => return None,
+        }
+    }
+    let (badge, code_lang) = static_badge_from_hint(badge_raw, has_code)?;
+    Some(SemanticHint {
+        badge,
+        smart_kind: is_url.then_some(SmartKind::Url),
+        code_lang: if has_code { code_lang } else { None },
+        is_table,
+        is_color,
+        is_number_or_finance,
+        is_contact,
+        is_oversized,
+    })
+}
+
+/// Overlays a validated daemon `SemanticHint` onto a preview-derived `ResolvedClipAnalysis`.
+pub fn apply_semantic_hint(analysis: &mut ResolvedClipAnalysis, hint: &SemanticHint) {
+    analysis.clip_type.badge = hint.badge;
+    if hint.is_oversized {
+        analysis.clip_type.category = SemanticCategory::SpecialDefensive;
+        analysis.clip_type.semantic = SemanticType::Special(SpecialState::Oversized);
+        analysis.clip_type.tier = RenderTier::T3MetadataSafety;
+    }
+    analysis.smart_kind = hint.smart_kind;
+    analysis.code_lang = hint.code_lang;
+    analysis.is_table = hint.is_table;
+    analysis.is_color = hint.is_color;
+    analysis.is_number_or_finance = hint.is_number_or_finance;
+    analysis.is_contact = hint.is_contact;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1670,228 +1894,4 @@ mod tests {
         assert_eq!(decode_semantic_hint("|NotABadge"), None);
         assert_eq!(decode_semantic_hint(&format!("|{}", "x".repeat(48))), None);
     }
-}
-
-/// Compact daemon-computed semantic hint stored on non-sensitive text rows so list
-/// badges and category filters remain accurate even when `preview` is truncated to 160 chars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SemanticHint {
-    pub badge: &'static str,
-    pub smart_kind: Option<SmartKind>,
-    pub code_lang: Option<CodeLang>,
-    pub is_table: bool,
-    pub is_color: bool,
-    pub is_number_or_finance: bool,
-    pub is_contact: bool,
-    pub is_oversized: bool,
-}
-
-const MAX_SEMANTIC_HINT_BYTES: usize = 40;
-
-fn static_badge_from_hint(
-    raw: &str,
-    has_code_flag: bool,
-) -> Option<(&'static str, Option<CodeLang>)> {
-    let code = |lang: CodeLang| has_code_flag.then_some(lang);
-    let out = match raw {
-        "Batch" => ("Batch", None),
-        "Sensitive" => ("Sensitive", None),
-        "Missing File" => ("Missing File", None),
-        "Cloud-Only" => ("Cloud-Only", None),
-        "Network File" => ("Network File", None),
-        "Encrypted" => ("Encrypted", None),
-        "Oversized" => ("Oversized", None),
-        "Image" => ("Image", None),
-        "Image Data URI" => ("Image Data URI", None),
-        "SVG Vector" => ("SVG Vector", None),
-        "Color" => ("Color", None),
-        "CSS Visual" => ("CSS Visual", None),
-        "JWT" => ("JWT", None),
-        "X.509 PEM" => ("X.509 PEM", None),
-        "Wi-Fi QR" => ("Wi-Fi QR", None),
-        "Contact/Event" => ("Contact/Event", None),
-        "cURL" => ("cURL", None),
-        "URL" => ("URL", None),
-        "TSV Table" => ("TSV Table", None),
-        "CSV Table" => ("CSV Table", None),
-        "Table" => ("Table", None),
-        "CSV" => ("CSV", None),
-        "JSON" => ("JSON", code(CodeLang::Json)),
-        ".env Config" => (".env Config", None),
-        "XML" => ("XML", None),
-        "Cron" => ("Cron", None),
-        "Stack Trace" => ("Stack Trace", None),
-        "Git Diff" => ("Git Diff", None),
-        "Diff" => ("Diff", None),
-        "Subtitle" => ("Subtitle", None),
-        "Aspect Ratio" => ("Aspect Ratio", None),
-        "Timestamp" => ("Timestamp", None),
-        "Finance/Math" => ("Finance/Math", None),
-        "Math" => ("Math", None),
-        "Numbers" => ("Numbers", None),
-        "Phone" => ("Phone", None),
-        "UUID/ULID" => ("UUID/ULID", None),
-        "Email" => ("Email", None),
-        "Base64" => ("Base64", None),
-        "File Path" => ("File Path", None),
-        "Unicode" => ("Unicode", None),
-        "Mermaid" => ("Mermaid", None),
-        "HTML Text" => ("HTML Text", None),
-        "Markdown Text" => ("Markdown Text", None),
-        "Rich Text" => ("Rich Text", None),
-        "Plain Text" => ("Plain Text", None),
-        "TypeScript" => ("TypeScript", Some(CodeLang::TypeScript)),
-        "JavaScript" => ("JavaScript", Some(CodeLang::JavaScript)),
-        "Rust" => ("Rust", Some(CodeLang::Rust)),
-        "Python" => ("Python", Some(CodeLang::Python)),
-        "SQL" => ("SQL", Some(CodeLang::Sql)),
-        "HTML" => ("HTML", Some(CodeLang::Html)),
-        "CSS" => ("CSS", Some(CodeLang::Css)),
-        "Go" => ("Go", Some(CodeLang::Go)),
-        "Shell" => ("Shell", Some(CodeLang::Shell)),
-        "C#" => ("C#", Some(CodeLang::CSharp)),
-        "C++" => ("C++", Some(CodeLang::Cpp)),
-        "Number" => ("Number", None),
-        "Temperature" => ("Temperature", None),
-        "Mass" => ("Mass", None),
-        "Length" => ("Length", None),
-        "Area" => ("Area", None),
-        "Volume" => ("Volume", None),
-        "2D Size" => ("2D Size", None),
-        "3D Size" => ("3D Size", None),
-        "CSS / Print" => ("CSS / Print", None),
-        "Storage" => ("Storage", None),
-        "Bandwidth" => ("Bandwidth", None),
-        "Duration" => ("Duration", None),
-        "Frame Rate" => ("Frame Rate", None),
-        "Speed" => ("Speed", None),
-        "Angle" => ("Angle", None),
-        "Energy" => ("Energy", None),
-        "Power" => ("Power", None),
-        "Pressure" => ("Pressure", None),
-        "GPS" => ("GPS", None),
-        _ => return None,
-    };
-    Some(out)
-}
-
-/// Encodes a zero-payload `<flags>|<badge>` semantic hint from the full clip body.
-/// Returns `None` for sensitive items, non-text kinds, or empty text.
-pub fn encode_semantic_hint(
-    text: &str,
-    kind: crate::ClipKind,
-    is_sensitive: bool,
-) -> Option<String> {
-    if is_sensitive
-        || !matches!(
-            kind,
-            crate::ClipKind::Text | crate::ClipKind::RichText | crate::ClipKind::Table
-        )
-        || text.trim().is_empty()
-    {
-        return None;
-    }
-    let container = match kind {
-        crate::ClipKind::RichText => RawContainer::RichHtml,
-        _ => RawContainer::Text,
-    };
-    let analysis = analyze_clip(&ClassifyInput {
-        container: Some(container),
-        text,
-        byte_len: text.len() as u64,
-        is_sensitive: false,
-        ..Default::default()
-    });
-    if analysis.clip_type.semantic == SemanticType::Special(SpecialState::SensitiveSecret) {
-        return None;
-    }
-    let badge = if kind == crate::ClipKind::Table {
-        "Table"
-    } else {
-        crate::rich_preview::badge_from_analysis(text, &analysis)
-    };
-    let is_oversized =
-        analysis.clip_type.semantic == SemanticType::Special(SpecialState::Oversized);
-    let mut flags = String::with_capacity(7);
-    if analysis.code_lang.is_some() {
-        flags.push('c');
-    }
-    if analysis.is_color {
-        flags.push('k');
-    }
-    if analysis.is_number_or_finance {
-        flags.push('n');
-    }
-    if is_oversized {
-        flags.push('o');
-    }
-    if analysis.is_contact {
-        flags.push('p');
-    }
-    if analysis.is_table || kind == crate::ClipKind::Table {
-        flags.push('t');
-    }
-    if analysis.smart_kind == Some(SmartKind::Url) {
-        flags.push('u');
-    }
-    let encoded = format!("{flags}|{badge}");
-    if encoded.len() > MAX_SEMANTIC_HINT_BYTES {
-        return None;
-    }
-    static_badge_from_hint(badge, analysis.code_lang.is_some())?;
-    Some(encoded)
-}
-
-/// Strictly decodes an allowlisted `<flags>|<badge>` hint. Rejects unknown/oversized values.
-pub fn decode_semantic_hint(raw: &str) -> Option<SemanticHint> {
-    if raw.is_empty() || raw.len() > MAX_SEMANTIC_HINT_BYTES {
-        return None;
-    }
-    let (flags, badge_raw) = raw.split_once('|')?;
-    let mut has_code = false;
-    let mut is_color = false;
-    let mut is_number_or_finance = false;
-    let mut is_oversized = false;
-    let mut is_contact = false;
-    let mut is_table = false;
-    let mut is_url = false;
-    for b in flags.bytes() {
-        match b {
-            b'c' => has_code = true,
-            b'k' => is_color = true,
-            b'n' => is_number_or_finance = true,
-            b'o' => is_oversized = true,
-            b'p' => is_contact = true,
-            b't' => is_table = true,
-            b'u' => is_url = true,
-            _ => return None,
-        }
-    }
-    let (badge, code_lang) = static_badge_from_hint(badge_raw, has_code)?;
-    Some(SemanticHint {
-        badge,
-        smart_kind: is_url.then_some(SmartKind::Url),
-        code_lang: if has_code { code_lang } else { None },
-        is_table,
-        is_color,
-        is_number_or_finance,
-        is_contact,
-        is_oversized,
-    })
-}
-
-/// Overlays a validated daemon `SemanticHint` onto a preview-derived `ResolvedClipAnalysis`.
-pub fn apply_semantic_hint(analysis: &mut ResolvedClipAnalysis, hint: &SemanticHint) {
-    analysis.clip_type.badge = hint.badge;
-    if hint.is_oversized {
-        analysis.clip_type.category = SemanticCategory::SpecialDefensive;
-        analysis.clip_type.semantic = SemanticType::Special(SpecialState::Oversized);
-        analysis.clip_type.tier = RenderTier::T3MetadataSafety;
-    }
-    analysis.smart_kind = hint.smart_kind;
-    analysis.code_lang = hint.code_lang;
-    analysis.is_table = hint.is_table;
-    analysis.is_color = hint.is_color;
-    analysis.is_number_or_finance = hint.is_number_or_finance;
-    analysis.is_contact = hint.is_contact;
 }
