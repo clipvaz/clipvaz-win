@@ -83,7 +83,7 @@ pub const PRIVACY_SECTIONS: &[LegalSection] = &[
     LegalSection {
         heading: "9. Updates & Contact",
         paragraphs: &[
-            "This policy applies to Clipvaz v0.1.5 (effective December 29, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
+            "This policy applies to Clipvaz v0.1.6 (effective December 29, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
         ],
     },
 ];

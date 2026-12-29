@@ -4,7 +4,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square)](#download--install)
 [![Website](https://img.shields.io/badge/website-clipvaz.github.io-10B981?style=flat-square)](https://clipvaz.github.io/clipvaz-win/)
-[![Version](https://img.shields.io/badge/version-0.1.5-10B981?style=flat-square)](#status--roadmap)
+[![Version](https://img.shields.io/badge/version-0.1.6-10B981?style=flat-square)](#status--roadmap)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-success?style=flat-square)](#privacy--security)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](#for-developers)
 [![License](https://img.shields.io/badge/license-AGPL%20v3-blue?style=flat-square)](LICENSE)
@@ -83,12 +83,12 @@ Handle quick screenshot fixes right inside Clipvaz:
 **Requirements:** Windows 11 x64 *(optional: `ffmpeg.exe` on `PATH` for extra video/audio presets)*.
 
 1. Go to [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases) (or the [Clipvaz Landing Page](https://clipvaz.github.io/clipvaz-win/)) and download:
-   - **`clipvaz-0.1.5-windows-x64.msi`** *(recommended — per-user installer, no admin needed)*, or
-   - **`clipvaz-0.1.5-windows-x64-portable.zip`** *(extract and run)*
+   - **`clipvaz-0.1.6-windows-x64.msi`** *(recommended — per-user installer, no admin needed)*, or
+   - **`clipvaz-0.1.6-windows-x64-portable.zip`** *(extract and run)*
    - Plus **`SHA256SUMS.txt`** to verify your download.
 2. Optional checksum verification in PowerShell:
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.5-windows-x64.msi
+   Get-FileHash -Algorithm SHA256 .\clipvaz-0.1.6-windows-x64.msi
    ```
 3. Run the installer (or extract the ZIP and open `clipvaz-daemon.exe`, then `clipvaz-ui.exe`).
 4. Turn clipboard capture **On** inside Clipvaz or **Settings** when you are ready.
@@ -129,13 +129,13 @@ Handle quick screenshot fixes right inside Clipvaz:
   - Freed SQLite pages are overwritten (`secure_delete = ON`), though SSD wear-leveling and external backups cannot guarantee physical erasure.
   - Media files are encrypted at rest (`AES-256-GCM` + Windows `DPAPI`); text metadata relies on your Windows user-account permissions.
   - Local Wi-Fi QR transfer uses temporary plain `http://` with a random 128-bit token (`180 s` TTL) — avoid untrusted public Wi-Fi.
-  - Current `v0.1.5` binaries are **unsigned**.
+  - Current `v0.1.6` binaries are **unsigned**.
 
 ---
 
 ## Status & Roadmap
 
-- **Current release:** `v0.1.5` — live on [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.5) with unsigned **WiX v5 MSI**, **Portable ZIP**, and `SHA256SUMS.txt`. See [CHANGELOG.md](CHANGELOG.md) for release history.
+- **Current release:** `v0.1.6` — live on [GitHub Releases](https://github.com/clipvaz/clipvaz-win/releases/tag/v0.1.6) with unsigned **WiX v5 MSI**, **Portable ZIP**, and `SHA256SUMS.txt`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 - **Done:** Core clipboard engine, Fluent 2 Win32 UI, reliability & multi-DPI, sessions & form-fill queue, smart previews & inline media player, mini image editing, 19-category unit engine, file converters, offline translation framework, workspaces & clean mode, local privacy/templates/legal docs, and automated CI + Release workflows.
 - **Next for General Availability:** Authenticode code signing, clean-VM install/upgrade/uninstall checks, and interactive Narrator/usability testing.
 

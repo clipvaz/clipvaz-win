@@ -3,6 +3,11 @@
 All notable changes to Clipvaz are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-29
+
+### Fixed
+- **System Tray Context Menu Positioning at High DPI:** Enabled `PerMonitorV2` DPI awareness (`SetProcessDpiAwarenessContext`) at the start of `clipvaz-daemon` so `GetCursorPos` and `NOTIFYICON_VERSION_4` tray anchors report real physical pixels instead of 96-DPI virtualized coordinates (fixes the menu opening far to the left on 125%/150%+ displays across warm, cold, and fallback paths).
+
 ## [0.1.5] - 2026-12-29
 
 ### Added

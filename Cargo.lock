@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "clipvaz-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "fend-core",
  "nucleo-matcher",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "clipvaz-daemon"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "clipvaz-core",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "clipvaz-ml"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "clipvaz-core",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "clipvaz-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "postcard",
  "serde",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "clipvaz-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clipvaz-core",
  "clipvaz-protocol",

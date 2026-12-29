@@ -226,6 +226,15 @@ fn main() -> ExitCode {
             instance_key,
             no_tray,
         } => {
+            // Match `clipvaz-ui`'s PerMonitorV2 DPI awareness so tray `GetCursorPos` /
+            // `NOTIFYICON_VERSION_4` coordinates are real physical pixels instead of
+            // 96-DPI virtualized offsets on 125%+ displays.
+            unsafe {
+                use windows_sys::Win32::UI::HiDpi::{
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+                };
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
             let Ok(pipe_name) = pipe_name_for_session(&instance_key) else {
                 eprintln!("clipvaz-daemon: invalid pipe name");
                 return ExitCode::from(1);
