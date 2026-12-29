@@ -936,6 +936,7 @@ pub(crate) struct WindowCtx {
     pub(crate) row_thumbs_order: Vec<u64>,
     pub(crate) row_thumbs_bytes: usize,
     pub(crate) onboarding_completed: bool,
+    pub(crate) last_seen_version: Option<String>,
     pub(crate) scroll_px: f32,
     pub(crate) scroll_target_px: f32,
     pub(crate) category_scroll_px: i32,
@@ -1080,6 +1081,7 @@ impl WindowCtx {
             preview_width_image_dip: self.preview_width_image_dip,
             preview_media_loop: self.preview_media_loop,
             preview_media_volume: self.preview_media_volume,
+            last_seen_version: self.last_seen_version.clone(),
         });
     }
 
@@ -6036,6 +6038,7 @@ pub fn run_popup_mode(
     let initial_hide_from_capture = ui_prefs.hide_from_capture;
     let initial_auto_blur_calls = ui_prefs.auto_blur_calls;
     let initial_onboarding_completed = ui_prefs.onboarding_completed;
+    let initial_last_seen_version = ui_prefs.last_seen_version;
     let initial_preview_word_wrap = ui_prefs.preview_word_wrap;
     let initial_preview_line_numbers = ui_prefs.preview_line_numbers;
     let initial_preview_width_code_dip = ui_prefs.preview_width_code_dip;
@@ -6333,6 +6336,7 @@ pub fn run_popup_mode(
         row_thumbs_order: Vec::new(),
         row_thumbs_bytes: 0,
         onboarding_completed: initial_onboarding_completed,
+        last_seen_version: initial_last_seen_version,
         scroll_px: 0.0,
         scroll_target_px: 0.0,
         category_scroll_px: 0,
@@ -6472,7 +6476,24 @@ pub fn run_popup_mode(
             };
             (&*raw_ctx).borrow_mut().sel_bar = Some(bar);
         }
-        apply_launch_mode(&mut (&*raw_ctx).borrow_mut(), launch_mode);
+        {
+            let mut ctx = (&*raw_ctx).borrow_mut();
+            apply_launch_mode(&mut ctx, launch_mode);
+            if !smoke_exit && launch_mode == PopupLaunchMode::Normal {
+                let current_ver = env!("CARGO_PKG_VERSION");
+                if ctx.last_seen_version.as_deref() != Some(current_ver) {
+                    ctx.last_seen_version = Some(current_ver.to_owned());
+                    ctx.persist_ui_prefs();
+                    if ctx.view_stack.is_main_list() && ctx.state.notice.is_none() {
+                        ctx.state.notice = Some(if ctx.state.is_id() {
+                            format!("Clipvaz v{current_ver} siap — tekan Win+V kapan saja")
+                        } else {
+                            format!("Clipvaz v{current_ver} ready — press Win+V anytime")
+                        });
+                    }
+                }
+            }
+        }
         // DWM cloak -> ShowWindow -> UpdateWindow -> DwmFlush -> uncloak ensures DWM
         // has composed our dark painted frame BEFORE the window becomes visible (zero white flash).
         reveal_popup_cloaked(hwnd, launch_mode != PopupLaunchMode::PasteStatus);

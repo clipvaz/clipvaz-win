@@ -40,6 +40,8 @@ pub struct UiPrefs {
     /// Persisted media preview preferences (`Loop` & `Volume 0..=1000`).
     pub preview_media_loop: bool,
     pub preview_media_volume: u16,
+    /// Last Clipvaz version the user opened (drives the one-time ready/updated notice).
+    pub last_seen_version: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -61,6 +63,7 @@ impl Default for UiPrefs {
             preview_width_image_dip: None,
             preview_media_loop: false,
             preview_media_volume: 1000,
+            last_seen_version: None,
         }
     }
 }
@@ -215,6 +218,12 @@ pub fn parse_ui_prefs_ini(content: &str) -> UiPrefs {
                     prefs.preview_media_volume = parsed.min(1000);
                 }
             }
+            "last_seen_version" => {
+                let v = val.trim();
+                if !v.is_empty() && v.len() <= 32 {
+                    prefs.last_seen_version = Some(v.to_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -231,8 +240,9 @@ pub fn serialize_ui_prefs_ini(prefs: &UiPrefs) -> String {
         o.map(|w| clamp_preview_width_dip(w).to_string())
             .unwrap_or_else(|| "auto".to_owned())
     };
+    let last_ver = prefs.last_seen_version.as_deref().unwrap_or("");
     format!(
-        "ui_scale_pct={}\ndual_pane={}\ntop_session_ids={}\ntop_template_ids={}\npreview_width_dip={}\nsort_most_used={}\nhide_from_capture={}\nauto_blur_calls={}\nonboarding_completed={}\npreview_word_wrap={}\npreview_line_numbers={}\npreview_width_code_dip={}\npreview_width_table_dip={}\npreview_width_image_dip={}\npreview_media_loop={}\npreview_media_volume={}\n",
+        "ui_scale_pct={}\ndual_pane={}\ntop_session_ids={}\ntop_template_ids={}\npreview_width_dip={}\nsort_most_used={}\nhide_from_capture={}\nauto_blur_calls={}\nonboarding_completed={}\npreview_word_wrap={}\npreview_line_numbers={}\npreview_width_code_dip={}\npreview_width_table_dip={}\npreview_width_image_dip={}\npreview_media_loop={}\npreview_media_volume={}\nlast_seen_version={}\n",
         clamp_ui_scale(prefs.ui_scale_pct),
         prefs.dual_pane,
         format_id_list(&prefs.top_session_ids),
@@ -249,6 +259,7 @@ pub fn serialize_ui_prefs_ini(prefs: &UiPrefs) -> String {
         fmt_opt_w(prefs.preview_width_image_dip),
         prefs.preview_media_loop,
         prefs.preview_media_volume.min(1000),
+        last_ver,
     )
 }
 
@@ -334,6 +345,7 @@ mod tests {
                     preview_width_image_dip: if dual { Some(480) } else { None },
                     preview_media_loop: dual,
                     preview_media_volume: if dual { 640 } else { 1000 },
+                    last_seen_version: if dual { Some("0.1.5".to_owned()) } else { None },
                 };
                 let raw = serialize_ui_prefs_ini(&prefs);
                 assert_eq!(parse_ui_prefs_ini(&raw), prefs);

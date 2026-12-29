@@ -28,9 +28,11 @@ try {
     $uiExe = Join-Path $repoRoot "target\release\clipvaz-ui.exe"
     $readmePath = Join-Path $repoRoot "README.md"
     $securityPath = Join-Path $repoRoot "SECURITY.md"
+    $iconPath = Join-Path $repoRoot "packaging\windows\clipvaz.ico"
+    $licenseRtf = Join-Path $repoRoot "packaging\windows\license.rtf"
     $wxsPath = Join-Path $repoRoot "packaging\windows\clipvaz.wxs"
 
-    foreach ($p in @($daemonExe, $uiExe, $readmePath, $securityPath, $wxsPath)) {
+    foreach ($p in @($daemonExe, $uiExe, $readmePath, $securityPath, $iconPath, $licenseRtf, $wxsPath)) {
         if (-not (Test-Path $p)) { throw "Missing required input: $p" }
     }
 
@@ -41,11 +43,15 @@ try {
 
     wix build $wxsPath `
         -arch x64 `
+        -ext WixToolset.UI.wixext `
+        -ext WixToolset.Util.wixext `
         -d "ProductVersion=$version" `
         -d "DaemonExe=$daemonExe" `
         -d "UiExe=$uiExe" `
         -d "ReadmePath=$readmePath" `
         -d "SecurityPath=$securityPath" `
+        -d "IconPath=$iconPath" `
+        -d "LicenseRtf=$licenseRtf" `
         -o $msiPath
 
     if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }

@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
       Name="Clipvaz"
       Manufacturer="Clipvaz Project"
@@ -10,6 +12,23 @@
     <SummaryInformation Description="Clipvaz local-first clipboard manager for Windows 11" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of Clipvaz is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- Brand icon & Add/Remove Programs metadata -->
+    <Icon Id="ClipvazIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="ClipvazIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://clipvaz.github.io/clipvaz-win/" />
+
+    <!-- Gracefully close running Clipvaz processes during upgrade or uninstall -->
+    <util:CloseApplication
+        Id="CloseClipvazUi"
+        Target="clipvaz-ui.exe"
+        CloseMessage="yes"
+        RebootPrompt="no" />
+    <util:CloseApplication
+        Id="CloseClipvazDaemon"
+        Target="clipvaz-daemon.exe"
+        CloseMessage="yes"
+        RebootPrompt="no" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="LocalProgramsFolder" Name="Programs">
@@ -69,7 +88,8 @@
             Name="Clipvaz"
             Description="Open Clipvaz clipboard manager"
             Target="[INSTALLFOLDER]clipvaz-ui.exe"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="ClipvazIcon" />
         <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
         <RegistryValue
             Root="HKCU"
@@ -85,5 +105,29 @@
       <ComponentGroupRef Id="ProductFiles" />
       <ComponentGroupRef Id="ProductShortcuts" />
     </Feature>
+
+    <!-- WiX v5 Minimal Wizard: Welcome -> License -> Install -> Finish (with Repair/Remove on re-run) -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <!-- Default-checked "Launch Clipvaz" option on Finish screen -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Clipvaz" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#ClipvazUiExe]" />
+    <CustomAction
+        Id="LaunchClipvaz"
+        BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+        DllEntry="WixShellExec"
+        Impersonate="yes"
+        Execute="immediate"
+        Return="ignore" />
+    <UI>
+      <Publish
+          Dialog="ExitDialog"
+          Control="Finish"
+          Event="DoAction"
+          Value="LaunchClipvaz"
+          Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
   </Package>
 </Wix>

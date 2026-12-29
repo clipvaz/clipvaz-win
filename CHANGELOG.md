@@ -3,6 +3,14 @@
 All notable changes to Clipvaz are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-29
+
+### Added
+- **Guided MSI Installer Wizard (`WixUI_Minimal`):** Shows clear **Welcome → License → Install → Finish** screens (and **Repair / Remove** when re-run) instead of closing silently in under a second.
+- **Auto-Launch Checkbox & Brand Icon:** Default-checked **Launch Clipvaz** option on the Finish screen (`WixShellExec`), brand icon (`ARPPRODUCTICON`) in Installed Apps and Start Menu shortcut, and concise AGPL-3.0 `license.rtf`.
+- **Safe Process Shutdown on Upgrade:** Gracefully closes running `clipvaz-ui.exe` and `clipvaz-daemon.exe` via `util:CloseApplication` during MSI upgrade/uninstall.
+- **One-Time Ready / Updated Notice:** Tracks `last_seen_version` in `ui_prefs.ini` so existing users upgrading with history see `"Clipvaz v0.1.5 ready — press Win+V anytime"` once, while fresh installs still auto-open 3-step Quick Setup onboarding.
+
 ## [0.1.4] - 2026-12-29
 
 ### Added
