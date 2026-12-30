@@ -13,7 +13,7 @@ pub struct LegalSection {
     pub paragraphs: &'static [&'static str],
 }
 
-pub const LEGAL_EFFECTIVE_DATE: &str = "December 28, 2026";
+pub const LEGAL_EFFECTIVE_DATE: &str = "December 30, 2026";
 pub const LEGAL_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LEGAL_PUBLISHER: &str = "Clipvaz Project";
 
@@ -83,7 +83,7 @@ pub const PRIVACY_SECTIONS: &[LegalSection] = &[
     LegalSection {
         heading: "9. Updates & Contact",
         paragraphs: &[
-            "This policy applies to Clipvaz v0.1.6 (effective December 29, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
+            "This policy applies to Clipvaz v0.1.7 (effective December 30, 2026). Future versions with new network or sync capabilities will update this notice prior to activation. For questions or privacy reports, contact Clipvaz Project via its official distribution page or repository.",
         ],
     },
 ];

@@ -13,7 +13,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use clipvaz_core::link_preview::{is_safe_public_preview_url, parse_http_url};
+use clipvaz_core::link_preview::{
+    is_safe_public_host_url, is_safe_public_preview_url, parse_http_url,
+};
 use clipvaz_protocol::WireErrorCode;
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
@@ -28,6 +30,9 @@ use windows_sys::Win32::Networking::WinHttp::{
 pub struct EgressPolicy {
     pub require_https: bool,
     pub allow_private_ips: bool,
+    /// Allows presigned CDN query params (e.g., GitHub Releases / Azure Blob `sig=`, `jwt=`).
+    /// Host/scheme/IP SSRF guards remain fully enforced.
+    pub allow_signed_query: bool,
     pub max_redirects: u8,
     pub max_bytes: u64,
     pub truncate_on_limit: bool,
@@ -40,6 +45,7 @@ impl EgressPolicy {
         Self {
             require_https: true,
             allow_private_ips: false,
+            allow_signed_query: true,
             max_redirects: 4,
             max_bytes,
             truncate_on_limit: false,
@@ -52,6 +58,7 @@ impl EgressPolicy {
         Self {
             require_https: false,
             allow_private_ips: false,
+            allow_signed_query: false,
             max_redirects: 2,
             max_bytes,
             truncate_on_limit: true,
@@ -64,6 +71,7 @@ impl EgressPolicy {
         Self {
             require_https: !allow_private_ips,
             allow_private_ips,
+            allow_signed_query: false,
             max_redirects: 0,
             max_bytes: 256 * 1024,
             truncate_on_limit: false,
@@ -198,7 +206,12 @@ fn validate_target_url(
         return Err(EgressError::BlockedHost);
     }
     if !policy.allow_private_ips {
-        if !is_safe_public_preview_url(url) {
+        let safe_url = if policy.allow_signed_query {
+            is_safe_public_host_url(url, 4096)
+        } else {
+            is_safe_public_preview_url(url)
+        };
+        if !safe_url {
             return Err(EgressError::BlockedHost);
         }
         let addrs = (host.as_str(), port)
@@ -683,6 +696,39 @@ mod tests {
         assert!(EgressPolicy::preview_get(96 * 1024).truncate_on_limit);
         assert!(!EgressPolicy::download_pack(1024, 5_000).truncate_on_limit);
         assert!(!EgressPolicy::ai_post(false).truncate_on_limit);
+    }
+
+    #[test]
+    fn download_pack_allows_signed_cdn_urls_while_preview_blocks_them() {
+        let signed = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=abc123%3D&jwt=eyJ.a.b";
+        let dl_policy = EgressPolicy::download_pack(1024, 5_000);
+        let preview_policy = EgressPolicy::preview_get(1024);
+
+        assert!(is_safe_public_host_url(signed, 4096));
+        assert!(!is_safe_public_preview_url(signed));
+        assert_eq!(
+            validate_target_url(signed, &preview_policy),
+            Err(EgressError::BlockedHost)
+        );
+        assert!(dl_policy.allow_signed_query);
+        assert_eq!(
+            validate_target_url("https://127.0.0.1/asset?sig=abc", &dl_policy),
+            Err(EgressError::BlockedHost)
+        );
+        assert_eq!(
+            validate_target_url(
+                "http://release-assets.githubusercontent.com/a?sig=abc",
+                &dl_policy
+            ),
+            Err(EgressError::BlockedHost)
+        );
+        assert_eq!(
+            validate_target_url(
+                "https://user:pass@release-assets.githubusercontent.com/a?sig=abc",
+                &dl_policy
+            ),
+            Err(EgressError::InvalidUrl)
+        );
     }
 
     #[test]

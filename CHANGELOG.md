@@ -3,6 +3,12 @@
 All notable changes to Clipvaz are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-30
+
+### Fixed
+- **In-App Auto-Updater Download ("Blocked unsafe update URL"):** GitHub Releases redirects downloads (`SHA256SUMS.txt`, MSI, and Portable ZIP) to presigned `release-assets.githubusercontent.com` URLs containing `sig=`/`jwt=`. Added `EgressPolicy::allow_signed_query` (enabled only for `download_pack`, keeping strict query-secret blocking for Rich Link Previews and full SSRF host/DNS/IPv4/IPv6 checks everywhere).
+  - **Upgrade note for existing users (v0.1.4–v0.1.6):** Please install `v0.1.7` once manually via **Settings → Updates → Open GitHub**. All local history and settings in `%LOCALAPPDATA%\Clipvaz\` are preserved, and future in-app updates work automatically.
+
 ## [0.1.6] - 2026-12-29
 
 ### Fixed

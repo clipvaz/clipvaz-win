@@ -12,25 +12,21 @@ pub struct LinkPreviewMeta {
     pub theme_color: Option<u32>,
 }
 
-/// Validates that a URL is safe to fetch for a Rich Link Preview:
-/// - Only `http://` or `https://`
-/// - Rejects embedded credentials (`user:pass@`), `localhost`, `.local`, `.internal`,
-///   and private/loopback/link-local IPv4/IPv6 literals (SSRF protection)
-/// - Rejects URLs containing obvious sensitive query parameters (`token=`, `api_key=`, `secret=`, etc.)
-pub fn is_safe_public_preview_url(raw: &str) -> bool {
+/// Validates scheme, length, credentials, and host against SSRF (without rejecting signed CDN query strings).
+pub fn is_safe_public_host_url(raw: &str, max_url_len: usize) -> bool {
     let url = raw.trim();
     if url.len() < 10
-        || url.len() > 2048
+        || url.len() > max_url_len
         || url
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
     {
         return false;
     }
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        r
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
     } else {
         return false;
     };
@@ -82,6 +78,19 @@ pub fn is_safe_public_preview_url(raw: &str) -> bool {
             return false;
         }
     }
+    true
+}
+
+/// Validates that a URL is safe to fetch for a Rich Link Preview:
+/// - Only `http://` or `https://`
+/// - Rejects embedded credentials (`user:pass@`), `localhost`, `.local`, `.internal`,
+///   and private/loopback/link-local IPv4/IPv6 literals (SSRF protection)
+/// - Rejects URLs containing obvious sensitive query parameters (`token=`, `api_key=`, `secret=`, etc.)
+pub fn is_safe_public_preview_url(raw: &str) -> bool {
+    if !is_safe_public_host_url(raw, 2048) {
+        return false;
+    }
+    let url = raw.trim();
     // Reject URLs carrying likely auth secrets in query string
     if let Some((_, query)) = url.split_once('?') {
         let q = query.to_ascii_lowercase();
